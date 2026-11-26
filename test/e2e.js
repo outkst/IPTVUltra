@@ -294,6 +294,30 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
         ch.name = was;
         return name === 'US: A LONG CHANNEL NAME WITH 40 CHARACTERS';
       }));
+  // The video area is 16:9, and the info panel gets the remaining width. A
+  // long name gets smaller letters and shows in full on 2 lines.
+  const info = await page.evaluate(() => {
+    const ch = channels[0];
+    const was = ch.name;
+    const el = document.getElementById('epgInfoName');
+    const v = document.querySelector('.epg-video-wrap').getBoundingClientRect();
+    const out = {ratio: Math.round(v.width / v.height * 100)};
+    ch.name = 'US: A SHORT NAME';
+    updateEPGInfoPanel(ch);
+    out.short = el.style.fontSize;
+    ch.name = 'US: A VERY LONG CHANNEL NAME '.repeat(4);
+    updateEPGInfoPanel(ch);
+    out.long = el.style.fontSize;
+    out.fits = el.scrollHeight <= el.clientHeight + 1;
+    ch.name = was;
+    updateEPGInfoPanel(
+        currentChannelIndex >= 0 ? channels[currentChannelIndex] : ch);
+    return out;
+  });
+  check(
+      'guide video area is 16:9; a long panel name gets smaller letters and fits',
+      info.ratio === 178 && info.short === '' && info.long !== '' && info.fits,
+      JSON.stringify(info));
   check(
       'guide name column: EPG_CH_W wide (375 px at 137%), Prev to its right',
       chCol.w === 375 && chCol.label === 375 && chCol.corner === 375 &&

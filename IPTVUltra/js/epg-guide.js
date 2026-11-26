@@ -1104,6 +1104,40 @@ function renderEPGGuide() {
   refreshEPGRows();
 }
 
+// The name in the info panel shows in full on a maximum of 2 lines (the user,
+// 2026-11-26). A longer name gets smaller letters, in steps of 5 %, to a
+// minimum of EPG_INFO_NAME_MIN of the letter height of the CSS.
+const EPG_INFO_NAME_MIN = 0.5;
+let _epgInfoNameObserver = null;
+/**
+ * Makes the letters of the panel name smaller until the name fits on 2 lines.
+ * The CSS clamps the name to 2 lines, thus `scrollHeight` is more than
+ * `clientHeight` while a part of the name is hidden. The app calls this
+ * function only when the channel or the width of the panel changes.
+ */
+function fitEpgInfoName() {
+  const el = document.getElementById('epgInfoName');
+  if (!el) return;
+  if (!_epgInfoNameObserver && typeof ResizeObserver !== 'undefined') {
+    // The width changes with the groups column and the text scale
+    let w = 0;
+    _epgInfoNameObserver = new ResizeObserver(entries => {
+      const nw = Math.round(entries[0].contentRect.width);
+      if (nw === w) return;
+      w = nw;
+      fitEpgInfoName();
+    });
+    _epgInfoNameObserver.observe(el.parentElement);
+  }
+  el.style.fontSize = '';
+  if (!el.clientHeight) return;  // the panel is hidden
+  const base = parseFloat(getComputedStyle(el).fontSize);
+  for (let f = 0.95;
+       f >= EPG_INFO_NAME_MIN - 0.001 && el.scrollHeight > el.clientHeight + 1;
+       f -= 0.05)
+    el.style.fontSize = (base * f).toFixed(1) + 'px';
+}
+
 function updateEPGInfoPanel(ch) {
   const logo = document.getElementById('epgInfoLogo');
   const name = document.getElementById('epgInfoName');
@@ -1120,6 +1154,7 @@ function updateEPGInfoPanel(ch) {
     logo.style.display = 'none';
 
   name.textContent = ch.name;
+  fitEpgInfoName();
   const groupEl = document.getElementById('epgInfoGroup');
   if (groupEl) groupEl.textContent = ch.group || '';
 
