@@ -602,8 +602,10 @@ function handleVodPlayerKey(e, up, down, left, right, enter) {
       if (swapToPreviousChannel()) showVodOsd();
       return;
     }
-    // Channel surfing: Down on the bar starts it, then Up/Down move the preview
-    if ((up || down) && (surf.active || (down && player.focus === 'bar'))) {
+    // Channel surfing: Down on the bar starts it, then Up/Down move the
+    // preview. Do not start a surf during a Left or Right hold.
+    if ((up || down) &&
+        (surf.active || (down && player.focus === 'bar' && !_isHolding()))) {
       e.preventDefault();
       surfStep(down ? 1 : -1);
       return;

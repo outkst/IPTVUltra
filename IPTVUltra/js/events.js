@@ -176,8 +176,9 @@ videoPlayer.addEventListener('playing', function() {
   }
   // The OSD timer keeps the OSD while the video is paused, also while a new
   // source loads. When the video plays and the OSD has no timer, start the
-  // timer again.
-  if (playerActive() && !vodPlay.osdTimer &&
+  // timer again. A hold and a push of OK keep the OSD with no timer. Thus, do
+  // not start the timer during a hold or a push of OK.
+  if (playerActive() && !vodPlay.osdTimer && !_isHolding() && !_enterOsdHeld &&
       document.getElementById('vodOsd').classList.contains('visible'))
     showVodOsd();
 });

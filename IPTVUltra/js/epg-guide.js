@@ -1143,7 +1143,10 @@ function fitEpgInfoName() {
       const nw = Math.round(entries[0].contentRect.width);
       if (nw === w) return;
       w = nw;
-      fitEpgInfoName();
+      // The refit changes the height of the observed column. Do the refit in
+      // the next frame, out of the callback, to prevent the error
+      // "ResizeObserver loop completed with undelivered notifications".
+      requestAnimationFrame(fitEpgInfoName);
     });
     _epgInfoNameObserver.observe(el.parentElement);
   }
