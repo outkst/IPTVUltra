@@ -522,7 +522,7 @@ function searchChannels(query) {
       score = Math.min(80, (matched / terms.length) * 60);
     }
     if (score < 85) {
-      const p = getCurrentProgramme(ch.tvgId);
+      const p = getCurrentProgramme(ch.tvgId, ch);
       if (p) {
         const tl = p.title.toLowerCase();
         let m = 0;
@@ -683,7 +683,7 @@ function renderChannelList() {
         logoHtml = `<div class="logo-placeholder">📺</div>`;
       }
       // EPG "now playing" line
-      const nowProg = getCurrentProgramme(ch.tvgId);
+      const nowProg = getCurrentProgramme(ch.tvgId, ch);
       const epgLine = nowProg ?
           `<span class="channel-epg">${
               escapeHtml(

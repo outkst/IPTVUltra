@@ -118,6 +118,8 @@ if (vodPlayerEl) {
       showVodOsd();
       return;
     }
+    // The Up Next card: the episode ended, and play() starts it again from 0
+    if (vodNextVisible()) return;
     if (vodPlay.active)
       toggleVodPause();
     else
@@ -172,6 +174,12 @@ videoPlayer.addEventListener('playing', function() {
     document.getElementById('vodLoading').classList.add('hidden');
     document.getElementById('vodPaused').classList.add('hidden');
   }
+  // The OSD timer keeps the OSD while the video is paused, also while a new
+  // source loads. When the video plays and the OSD has no timer, start the
+  // timer again.
+  if (playerActive() && !vodPlay.osdTimer &&
+      document.getElementById('vodOsd').classList.contains('visible'))
+    showVodOsd();
 });
 videoPlayer.addEventListener('pause', function() {
   if (playerActive() && !vodPlay.ended && !videoPlayer.ended) {
@@ -577,6 +585,8 @@ document.addEventListener('keydown', (e) => {
     if (playerActive())
       document.getElementById('vodPaused').classList.add('hidden');
   } else if (kc === 19) {
+    // The Up Next card: the episode ended, and the pause icon must not show
+    if (playerActive() && vodNextVisible()) return;
     player.zapOsd = false;
     videoPlayer.pause();
     showPlayerControls();

@@ -985,7 +985,13 @@ function rebuildEPGSkeleton(winStart, winEnd) {
   timeMarks.innerHTML = tmHtml;
 }
 
-function refreshEPGRows() {
+/**
+ * Builds the guide rows again for currentFilteredChannels.
+ * @param {?Object=} focusCh The channel that had the cursor before the list
+ *     was made again. In a refresh of the same list, the cursor stays on this
+ *     channel when it is still in the list.
+ */
+function refreshEPGRows(focusCh) {
   const scrollOuter = document.getElementById('epgScrollOuter');
   const body = document.getElementById('epgBody');
   if (!body) return;
@@ -996,7 +1002,16 @@ function refreshEPGRows() {
   const listKey = epgListKey();
   const newList = listKey !== _epgListKey;
   _epgListKey = listKey;
-  if (newList) epgFocusedRowIdx = 0;
+  if (newList) {
+    epgFocusedRowIdx = 0;
+  } else if (focusCh) {
+    // The order of some groups changes with time or with the play history
+    // (Recent, event groups, saved searches). Keep the cursor on the channel,
+    // not on the row number. Set it before the rows are built, because
+    // buildEPGRow reads it.
+    const idx = currentFilteredChannels.indexOf(focusCh);
+    if (idx >= 0) epgFocusedRowIdx = idx;
+  }
 
   body.innerHTML = '';
   body.style.height = '';
@@ -1070,6 +1085,9 @@ function renderEPGGuide() {
     return;
   }
 
+  // renderChannelList replaces currentFilteredChannels. Keep the channel that
+  // has the cursor now.
+  const focusCh = currentFilteredChannels[epgFocusedRowIdx] || null;
   renderChannelList();  // always updates currentFilteredChannels (exits early
                         // for Xtream after filtering)
 
@@ -1101,7 +1119,7 @@ function renderEPGGuide() {
                   _epgX - (winStart - prevStart) / 60000 * EPG_PX_PER_MIN)));
     }
   }
-  refreshEPGRows();
+  refreshEPGRows(focusCh);
 }
 
 // The name in the info panel shows in full on a maximum of 2 lines (the user,

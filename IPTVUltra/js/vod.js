@@ -976,6 +976,8 @@ function vodHomeRows() {
     });
   return rows;
 }
+// The catalog load that has a continuation to render Home again.
+let _vodHomeWait = null;
 function renderVodHome() {
   const home = document.getElementById('vodHome');
   document.getElementById('vodGrid').style.display = 'none';
@@ -1010,9 +1012,13 @@ function renderVodHome() {
     sec.appendChild(strip);
     home.appendChild(sec);
   });
-  if (!all && !_vodAllLoading[vodMode]) {
+  // Attach 1 continuation to each load, also to a load that a different
+  // screen started. loadVodAll gives back the promise of a load that runs.
+  const allLoad = all ? null : loadVodAll(vodMode);
+  if (allLoad && allLoad !== _vodHomeWait) {
     const mode = vodMode;
-    loadVodAll(mode)
+    _vodHomeWait = allLoad;
+    allLoad
         .then(() => {
           if (vodMode === mode && vodNav.screen === 'home') renderVodHome();
         })
