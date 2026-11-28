@@ -6273,6 +6273,49 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       okHold.first === 2 && okHold.second === 5 && okHold.third === 2 &&
           okHold.toggles === 0 && okHold.prev,
       JSON.stringify(okHold));
+  // After a channel change in the live player, the banner goes after 3 s,
+  // also while the new stream loads (paused video). A pause that you start
+  // keeps the banner.
+  const zapOsd = await page.evaluate(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const osd = document.getElementById('vodOsd');
+    const shown = () => osd.classList.contains('visible');
+    const out = {};
+    selectChannel(2);
+    selectChannel(5);
+    enterLivePlayer();
+    // A hold of OK, then the new channel loads with a paused video
+    _enterDown = true;
+    enterLongPress();
+    videoPlayer.pause();
+    out.okAt0 = shown();
+    await sleep(3300);
+    out.okAt3 = shown();
+    // Red, then CH+
+    swapToPreviousChannel() && showVodOsd();
+    videoPlayer.pause();
+    await sleep(3300);
+    out.red = shown();
+    zapChannel(1);
+    videoPlayer.pause();
+    await sleep(3300);
+    out.ch = shown();
+    // A pause that you start keeps the banner
+    videoPlayer.play().catch(() => {});
+    toggleLivePause();
+    await sleep(3300);
+    out.paused = shown();
+    toggleLivePause();
+    _enterDown = false;
+    exitLivePlayer();
+    window.__vsRestore();
+    return out;
+  });
+  check(
+      'after a channel change the live banner goes in 3 s; a pause keeps it',
+      zapOsd.okAt0 && !zapOsd.okAt3 && !zapOsd.red && !zapOsd.ch &&
+          zapOsd.paused,
+      JSON.stringify(zapOsd));
 
   check(
       'no uncaught page errors', errors.length === 0,

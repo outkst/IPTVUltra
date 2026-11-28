@@ -699,8 +699,11 @@ const player = {
   focus: 'bar',
   btn: 0,
   btns: [],
-  wakeKey: 0  // key code of the Up/Down press that showed the hidden OSD
-};            // OSD focus: 'bar' (default) or 'buttons'; btn = index into btns
+  wakeKey: 0,  // key code of the Up/Down press that showed the hidden OSD
+  // A channel change in the live player: the banner timer hides the banner
+  // also while the new stream loads (the video is paused then)
+  zapOsd: false
+};  // OSD focus: 'bar' (default) or 'buttons'; btn = index into btns
 const livePlayer = {
   active: false
 };  // live TV shown in the app-owned full-viewport player (same OSD as VOD)

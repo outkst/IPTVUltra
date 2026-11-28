@@ -564,6 +564,7 @@ document.addEventListener('keydown', (e) => {
     if (playerActive())
       document.getElementById('vodPaused').classList.add('hidden');
   } else if (kc === 19) {
+    player.zapOsd = false;
     videoPlayer.pause();
     showPlayerControls();
     if (playerActive())

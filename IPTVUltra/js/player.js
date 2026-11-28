@@ -382,7 +382,10 @@ function showVodOsd() {
   osd.classList.add('visible');
   if (vodPlay.osdTimer) clearTimeout(vodPlay.osdTimer);
   vodPlay.osdTimer = setTimeout(() => {
-    if (videoPlayer.paused && !surf.active) return;  // keep it up while paused
+    vodPlay.osdTimer = null;
+    // Keep it up while paused, but not while a new channel loads
+    if (videoPlayer.paused && !surf.active && !player.zapOsd) return;
+    player.zapOsd = false;
     osd.classList.remove('visible');
     surfCancel();  // a preview that was not tuned is dropped with the banner
     player.focus = 'bar';  // next Up always starts from the bar
@@ -392,6 +395,7 @@ function showVodOsd() {
 function hideVodOsd() {
   const osd = document.getElementById('vodOsd');
   osd.classList.remove('visible');
+  player.zapOsd = false;
   surfCancel();
   if (vodPlay.osdTimer) {
     clearTimeout(vodPlay.osdTimer);
@@ -401,6 +405,7 @@ function hideVodOsd() {
   updatePlayerFocus();
 }
 function toggleVodPause() {
+  player.zapOsd = false;
   if (videoPlayer.paused)
     videoPlayer.play().catch(() => {});
   else
