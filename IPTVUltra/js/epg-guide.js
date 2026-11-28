@@ -1468,7 +1468,10 @@ async function fetchXtreamEpgFor(tvgId) {
 function epgMergeShort(old, progs) {
   if (!old || !old.length) return progs;
   const first = progs[0].start;
-  const from = Date.now() - epgPastHours() * 3600000;
+  // The lower limit is the start of the guide window (the full hour, as in
+  // renderEPGGuide). Thus, the merge keeps each program that the window shows.
+  const from =
+      Math.floor((Date.now() - epgPastHours() * 3600000) / 3600000) * 3600000;
   const out = [];
   for (const p of old) {
     if (p.start >= first) break;

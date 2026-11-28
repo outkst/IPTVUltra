@@ -625,10 +625,15 @@ function renderChannelList() {
   // Row height depends on whether EPG data is available
   const ITEM_H = epgData.size > 0 ? CH_ITEM_H_EPG : CH_ITEM_H;
   const ITEM_INNER = ITEM_H - 2;
+  const prevItemH = _stdItemH;
   _stdItemH = ITEM_H;
 
-  // Setup virtual container (preserve scroll position across re-renders)
-  const savedScrollTop = channelListDiv.scrollTop;
+  // Setup virtual container (preserve scroll position across re-renders).
+  // When the row height changes (the first EPG load), scale the position, so
+  // that the same rows stay visible.
+  let savedScrollTop = channelListDiv.scrollTop;
+  if (prevItemH > 0 && prevItemH !== ITEM_H)
+    savedScrollTop = Math.round(savedScrollTop * ITEM_H / prevItemH);
   channelListDiv.innerHTML = '';
   channelListDiv.style.position = 'relative';
   const virtualContainer = document.createElement('div');

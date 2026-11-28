@@ -805,7 +805,7 @@ function goToHomeScreen() {
   mainApp.style.display = 'none';
   showLoading(false);
   renderSavedPlaylists();
-  setLoadSelectedButtonEnabled(true);
+  setLoadSelectedButtonEnabled(selectedPlaylistId !== null);
   updateStartStatus('Ready', false, false, false, 0);
   setTimeout(() => {
     updateFocusableElements();

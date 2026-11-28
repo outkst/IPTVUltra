@@ -1595,9 +1595,16 @@ function umsTechUpdated(u) {
   } else if (u.kind === 'live' && liveUms === u) {
     noteCurrentStreamTech();
     if (livePlayer.active) {
+      // The media service sends many messages. Show the banner again only for
+      // a new string while the banner shows, and not during a hold (the hold
+      // keeps the banner with no timer). The surf preview has its own line.
+      const changed = s !== u.lastTech;
+      u.lastTech = s;
       const el = document.getElementById('vodOsdTech');
-      if (el) el.textContent = s;
-      if (s) showVodOsd();
+      if (el && !surf.active) el.textContent = s;
+      if (s && changed && !_isHolding() && !surf.active &&
+          document.getElementById('vodOsd').classList.contains('visible'))
+        showVodOsd();
     } else if (s)
       showFeedStats(s);
   }
@@ -1934,7 +1941,9 @@ function startNativeRate(dir) {
     }
     const dur = (isFinite(videoPlayer.duration) && videoPlayer.duration) ||
         vodPlay.dur || 0;
-    if ((dir === 'right' && dur && t >= dur - 1) ||
+    // Stop before the end: 1 tick at 32x is 3.2 s of video. If the file ends,
+    // the play() of _stopHold starts it again from 0.
+    if ((dir === 'right' && dur && t >= dur - 1 - Math.abs(rate) * 0.1) ||
         (dir === 'left' && t <= 0.5))
       _stopHold();
   }, 100);

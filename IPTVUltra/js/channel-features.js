@@ -596,6 +596,15 @@ function normChannelName(name) {
       .replace(_RE_NAME_TAGS, ' ')
       .replace(_RE_NON_ALNUM, '');
 }
+/**
+ * Tells if a channel is an event channel (a group with PPV or EVENT in the
+ * name, or a name with an event time).
+ * @param {!Object} ch The channel.
+ * @return {boolean}
+ */
+function altIsEvent(ch) {
+  return _RE_UT_GROUP.test(ch.group || '') || !!eventOf(ch);
+}
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
 let _altIndex = null;  // { byId, byName }: lower-case tvg-id / normalised name
@@ -617,12 +626,15 @@ function alternateSources(idx) {
       };
       for (let i = 0; i < channels.length; i++) {
         const c = channels[i];
-        add(byId, (c.tvgId || '').toLowerCase(), i);
+        if (!altIsEvent(c)) add(byId, (c.tvgId || '').toLowerCase(), i);
         add(byName, normChannelName(c.name), i);
       }
       _altIndex = {byId, byName};
     }
-    const id = (ch.tvgId || '').toLowerCase(), nm = normChannelName(ch.name);
+    // Event channels can share 1 EPG id, but each one is a different event.
+    // Thus, find the versions of an event channel by the name only.
+    const id = altIsEvent(ch) ? '' : (ch.tvgId || '').toLowerCase();
+    const nm = normChannelName(ch.name);
     const set = new Set([].concat(
         (id && _altIndex.byId.get(id)) || [],
         (nm && _altIndex.byName.get(nm)) || []));
@@ -1250,12 +1262,18 @@ async function loadEPG(url) {
   try {
     const response = await fetch(url, {signal: ctl.signal});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const reader = response.body.getReader();
+    // xmltvTextReader unpacks a .gz file that has no Content-Encoding, and it
+    // gives text. Then bytesRead counts the characters of the unpacked text.
+    // A browser with no TextDecoderStream reads the bytes as before.
+    const textReader = typeof TextDecoderStream !== 'undefined' ?
+        await xmltvTextReader(response.body) :
+        null;
+    const reader = textReader || response.body.getReader();
 
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
-      bytesRead += value.byteLength;
+      bytesRead += textReader ? value.length : value.byteLength;
       if (bytesRead > EPG_M3U_MAX_BYTES) {
         cut = `${Math.round(EPG_M3U_MAX_BYTES / 1048576)} MB limit`;
         reader.cancel();
@@ -1268,7 +1286,7 @@ async function loadEPG(url) {
         buffer = buffer.slice(cursor);
         cursor = 0;
       }
-      buffer += decoder.decode(value, {stream: true});
+      buffer += textReader ? value : decoder.decode(value, {stream: true});
 
       // Extract complete <channel> elements (always before <programme> in
       // XMLTV)
@@ -1437,6 +1455,16 @@ async function loadEPG(url) {
   } catch (err) {
     // goToHomeScreen aborts the download: that is not an error
     if (ctl.signal.aborted) return;
+    if (_epgLoadedAt) {
+      // A periodic refresh failed. The old data stays. Do the next try after
+      // 30 min, not at each minute tick, and show no error toast.
+      _epgLoadedAt = Date.now() - EPG_M3U_REFRESH_MS + 30 * 60000;
+      diagLog(`XMLTV (M3U): the refresh failed: ${err.message}`);
+      hideEPGToast();
+      if (currentChannelIndex >= 0 && channels[currentChannelIndex])
+        statusArea.innerText = `▶️ ${channels[currentChannelIndex].name}`;
+      return;
+    }
     statusArea.innerText = `⚠️ EPG failed: ${err.message}`;
     showEPGToast(err.message, 'error');
     hideEPGToast(7000);

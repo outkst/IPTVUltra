@@ -458,6 +458,9 @@ document.addEventListener('keydown', (e) => {
   if (!_inPlayerMode()) return;
   if (playerActive() && (vodNextVisible() || vodTracksOpen()))
     return;  // Left/Right belong to the card / menu
+  // During a surf, the banner shows a different channel: do not move the
+  // channel that plays
+  if (livePlayer.active && surf.active) return;
   if (playerActive() && player.focus === 'buttons' &&
       document.getElementById('vodOsd').classList.contains('visible'))
     return;  // moving between buttons
@@ -487,6 +490,10 @@ document.addEventListener('keyup', (e) => {
     return;
   }
   if (playerActive() && (vodNextVisible() || vodTracksOpen())) {
+    _holdKeyDir = null;
+    return;
+  }
+  if (livePlayer.active && surf.active && !_isHolding()) {
     _holdKeyDir = null;
     return;
   }
@@ -559,6 +566,12 @@ document.addEventListener('keydown', (e) => {
   // stream, and the provider counts the previous one for approximately 15 s
   if (e.repeat) return;
   if (kc === 415) {
+    // The Up Next card: the episode ended, and play() starts it again from 0.
+    // Thus, Play starts the next episode.
+    if (playerActive() && vodNextVisible()) {
+      playNextEpisode();
+      return;
+    }
     videoPlayer.play().catch(() => {});
     showPlayerControls();
     if (playerActive())

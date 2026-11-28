@@ -1509,11 +1509,16 @@ let _consRecheckMs = 20 * 1000;  // the e2e suite sets a shorter time
 async function xtreamCheckConnections(force = false) {
   if (!_xt || (!force && Date.now() - _consCheckAt < 15000)) return _consInfo;
   _consCheckAt = Date.now();
+  // If a different playlist loads during the fetch, ignore the answer. The
+  // account of the previous playlist must not apply to the next playlist.
+  const xt = _xt;
   try {
     const r = await fetch(
-        `${_xt.base}/player_api.php?username=${_xt.u}&password=${_xt.pw}`);
+        `${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}`);
+    if (_xt !== xt) return null;
     if (!r.ok) return _consInfo;
     const j = await r.json();
+    if (_xt !== xt) return null;
     const ui = j && j.user_info;
     if (!ui) return _consInfo;
     const active = parseInt(ui.active_cons), max = parseInt(ui.max_connections);
@@ -1527,7 +1532,7 @@ async function xtreamCheckConnections(force = false) {
     };
   } catch (_) { /* provider unreachable: nothing to say */
   }
-  return _consInfo;
+  return _xt === xt ? _consInfo : null;
 }
 // Human explanation of a failing stream when the account, not the channel, is
 // the cause; '' otherwise
@@ -1563,8 +1568,9 @@ function resetAccountCheck() {
 let _lastStreamOpenAt = 0;  // set by loadLiveSource
 function noteStreamFailureForAccount(idx) {
   if (!_xt || currentPlaylistType !== 'xtream') return;
+  const xt = _xt;
   xtreamCheckConnections().then(ci => {
-    if (!ci || currentChannelIndex !== idx) return;
+    if (!ci || _xt !== xt || currentChannelIndex !== idx) return;
     if (accountProblemText(ci)) {
       reportAccountProblem(ci);
     } else if (consFull(ci)) {
@@ -1602,8 +1608,9 @@ function recheckFullAccount() {
   const playing = !videoPlayer.paused && videoPlayer.readyState >= 3;
   if (currentChannelIndex < 0 || vodMode !== 'live' || playing) return;
   const old = _consInfo;  // a new answer is always a new object
+  const xt = _xt;
   xtreamCheckConnections(true).then(ci => {
-    if (!ci || ci === old || !consFull(ci)) return;
+    if (!ci || _xt !== xt || ci === old || !consFull(ci)) return;
     ci.confirmed = true;
     reportAccountProblem(ci);
   });

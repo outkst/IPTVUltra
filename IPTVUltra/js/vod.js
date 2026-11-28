@@ -1332,6 +1332,7 @@ async function openVodItem(item) {
   vodNav.detail = {item, info: null, loading: true, error: null};
   vodNav.detailZone = 'buttons';
   vodNav.detailBtn = 0;
+  vodNav.detailBtnId = '';
   vodNav.season = 0;
   vodNav.epIdx = 0;
   renderVodDetails();
@@ -1560,6 +1561,7 @@ function vodDetailButtons() {
 function vodKeepDetailBtn(id) {
   const btns = vodDetailButtons();
   const i = btns.findIndex(b => b.id === id);
+  vodNav.detailBtnId = id;
   if (i >= 0)
     vodNav.detailBtn = i;
   else if (vodNav.detailBtn >= btns.length)
@@ -1628,6 +1630,15 @@ function renderVodDetails() {
           .join(' · ') :
       '';
   const btns = vodDetailButtons();
+  // A change of the progress (Red on an episode, or the return from the
+  // player) can add or remove a button before the focused button. Thus, find
+  // the focused button again by its ID.
+  const keepI = btns.findIndex(b => b.id === vodNav.detailBtnId);
+  if (keepI >= 0)
+    vodNav.detailBtn = keepI;
+  else if (vodNav.detailBtn >= btns.length)
+    vodNav.detailBtn = 0;
+  vodNav.detailBtnId = btns[vodNav.detailBtn] ? btns[vodNav.detailBtn].id : '';
   let html =
       `<div class="vod-backdrop"${
           backdrop ?
@@ -1726,6 +1737,7 @@ function renderVodDetails() {
         vodNav.detailZone = 'buttons';
         vodNav.detailBtn = +b.dataset.i;
         const btn = vodDetailButtons()[vodNav.detailBtn];
+        vodNav.detailBtnId = btn ? btn.id : '';
         if (btn && !btn.disabled) btn.act();
       }));
   box.querySelectorAll('.vod-season')
@@ -1812,11 +1824,12 @@ function handleVodDetailsKey(e, up, down, left, right, enter) {
   e.preventDefault();
   const season0 = vodNav.season;
   if (z === 'buttons') {
-    if (left)
-      vodNav.detailBtn = Math.max(0, vodNav.detailBtn - 1);
-    else if (right)
-      vodNav.detailBtn = Math.min(btns.length - 1, vodNav.detailBtn + 1);
-    else if (down) {
+    if (left || right) {
+      vodNav.detailBtn = left ? Math.max(0, vodNav.detailBtn - 1) :
+                                Math.min(btns.length - 1, vodNav.detailBtn + 1);
+      const fb = btns[vodNav.detailBtn];
+      vodNav.detailBtnId = fb ? fb.id : '';
+    } else if (down) {
       if (hasSeasons)
         vodNav.detailZone = 'seasons';
       else if (hasEps)

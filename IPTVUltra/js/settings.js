@@ -532,6 +532,15 @@ function settingsRows() {
             renderVodHome();
           else if (vodNav.screen === 'grid' && vodNav.list === 'all')
             openVodList('all', null, vodNav.query);
+          else if (vodNav.screen === 'grid' && vodNav.list === 'favs') {
+            // The Favorites grid uses the filter of the setting too.
+            vodNav.baseItems = vodFavItems();
+            vodNav.items = vodDerivedItems();
+            vodNav.focus =
+                Math.max(0, Math.min(vodNav.focus, vodNav.items.length - 1));
+            renderVodGrid();
+            updateVodGridFocus();
+          }
           vodNav.catIdx = vodActiveCatIdx();
         }
       }
