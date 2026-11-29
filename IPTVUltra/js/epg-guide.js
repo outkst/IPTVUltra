@@ -2360,6 +2360,7 @@ async function xtreamFetchChannels(base, username, password, progress) {
   if (!Array.isArray(streams) || !streams.length)
     throw new Error('No live channels found');
   const parsed = [];
+  const pre = xtreamLiveUrlPrefix(base, username, password);
   const BATCH = 5000;
   for (let i = 0; i < streams.length; i += BATCH) {
     const slice = streams.slice(i, i + BATCH);
@@ -2373,7 +2374,7 @@ async function xtreamFetchChannels(base, username, password, progress) {
         tvgId: s.epg_channel_id || String(s.stream_id),
         tvgLogo: s.stream_icon || '',
         group: catMap[String(s.category_id)] || '',
-        url: xtreamLiveUrl(base, username, password, s.stream_id),
+        url: pre + s.stream_id + '.m3u8',
         streamId: s.stream_id,
         num: isNaN(num) ?
             0 :
@@ -2394,9 +2395,10 @@ async function xtreamFetchChannels(base, username, password, progress) {
 function applyXtreamChannels(
     parsed, base, username, password, fromCache, tz, epgOffsetMin) {
   // The cache key has no password. Thus, make the URLs from the current one.
+  const pre = xtreamLiveUrlPrefix(base, username, password);
   for (const ch of parsed)
     if (ch.streamId != null && ch.streamId !== '')
-      ch.url = xtreamLiveUrl(base, username, password, ch.streamId);
+      ch.url = pre + ch.streamId + '.m3u8';
   channels = parsed;
   buildChannelIndexMap();
   _xt = {

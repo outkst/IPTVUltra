@@ -8,8 +8,12 @@ let _chanByNum = new Map();  // provider channel number → index in channels[]
                              // (direct entry with the digit keys)
 let _chanByUrl =
     new Map();  // stream URL → index (Recent list, alternate sources)
-let _chansByFavId = new Map();  // favorite id → [channels], so Favorites can
-                                // follow the user's order
+// The decoded stream URL → index. chanIndexByUrl makes this map only for a URL
+// that is not in _chanByUrl.
+let _chanByPlainUrl = null;
+// The Xtream stream ID → index (chanIndexByFavId). The key is the stream ID
+// with no 's:' text, because 18,000 new key strings use memory.
+let _chanByStreamId = new Map();
 // A favorite is one exact channel: the Xtream stream id, else the stream URL.
 // (Until 3.12 it was the tvg-id, which quality variants share, so starring the
 // 1080p entry also listed its 720p and 480p copies.)
@@ -57,7 +61,57 @@ function decodeUrlSafe(url) {
 function chanIndexByUrl(url) {
   if (!url) return undefined;
   const i = _chanByUrl.get(url);
-  return i !== undefined ? i : _chanByUrl.get(decodeUrlSafe(url));
+  if (i !== undefined) return i;
+  // Saved URLs from before 3.17.0 have no URL encoding of the user name and
+  // the password. The map of the decoded URLs is made only for such a URL.
+  if (!_chanByPlainUrl) {
+    _chanByPlainUrl = new Map();
+    for (let j = 0; j < channels.length; j++) {
+      const u = channels[j].url;
+      if (!u) continue;
+      const plain = decodeUrlSafe(u);
+      if (plain !== u && !_chanByPlainUrl.has(plain))
+        _chanByPlainUrl.set(plain, j);
+    }
+  }
+  const p = _chanByPlainUrl.get(url);
+  return p !== undefined ? p : _chanByUrl.get(decodeUrlSafe(url));
+}
+/**
+ * The index of the first channel with a favorite id (favIdOf).
+ * @param {string} id The favorite id.
+ * @return {number} The index, or -1.
+ */
+function chanIndexByFavId(id) {
+  id = String(id || '');
+  let i;
+  if (id.startsWith('s:')) {
+    const s = id.slice(2);
+    i = _chanByStreamId.get(s);
+    if (i === undefined && s !== '' && String(Number(s)) === s)
+      i = _chanByStreamId.get(Number(s));
+  } else if (id.startsWith('u:')) {
+    i = _chanByUrl.get(id.slice(2));
+  } else if (id.startsWith('idx_')) {
+    i = parseInt(id.slice(4), 10);
+  }
+  if (i !== undefined && channels[i] && favIdOf(channels[i], i) === id)
+    return i;
+  // The first channel with a URL can have a stream ID, and a subsequent
+  // channel with the same URL can have no stream ID
+  if (!id.startsWith('u:') || i === undefined) return -1;
+  for (let j = i + 1; j < channels.length; j++)
+    if (favIdOf(channels[j], j) === id) return j;
+  return -1;
+}
+/**
+ * The first channel with a favorite id.
+ * @param {string} id The favorite id.
+ * @return {?Object} The channel, or null.
+ */
+function chanByFavId(id) {
+  const i = chanIndexByFavId(id);
+  return i >= 0 ? channels[i] : null;
 }
 /**
  * Removes the caches that keep a reference to a channel list. A cache of an
@@ -67,13 +121,16 @@ function clearChannelListCaches() {
   _epgPastHoursFor = null;
   _epgPastHoursLen = -1;
   _ssCache = null;
+  _chanByPlainUrl = null;
+  _chanByUrl = new Map();
+  _chanByNum = new Map();
+  _chanByStreamId = new Map();
+  _altSources.clear();
+  _altIndex = null;
 }
 function buildChannelIndexMap() {
   clearChannelListCaches();
   channelIndexMap = new Map();
-  _chanByNum = new Map();
-  _chanByUrl = new Map();
-  _chansByFavId = new Map();
   for (let i = 0; i < channels.length; i++) {
     const ch = channels[i];
     const g = normGroupName(ch.group);
@@ -81,22 +138,12 @@ function buildChannelIndexMap() {
     channelIndexMap.set(ch, i);
     const n = ch.num;
     if (n > 0 && !_chanByNum.has(n)) _chanByNum.set(n, i);
-    if (ch.url && !_chanByUrl.has(ch.url)) {
-      _chanByUrl.set(ch.url, i);
-      // Saved URLs from before 3.17.0 have no URL encoding of the user name
-      // and the password
-      const plain = decodeUrlSafe(ch.url);
-      if (plain !== ch.url && !_chanByUrl.has(plain)) _chanByUrl.set(plain, i);
-    }
-    const fid = favIdOf(ch, i);
-    if (_chansByFavId.has(fid))
-      _chansByFavId.get(fid).push(ch);
-    else
-      _chansByFavId.set(fid, [ch]);
+    if (ch.url && !_chanByUrl.has(ch.url)) _chanByUrl.set(ch.url, i);
+    const sid = ch.streamId;
+    if (sid != null && sid !== '' && !_chanByStreamId.has(sid))
+      _chanByStreamId.set(sid, i);
   }
   _searchCache = {query: null, result: null};
-  _altSources.clear();
-  _altIndex = null;
   buildEventProgs();
 }
 function chDisplayNum(ch, idx) {
@@ -638,28 +685,40 @@ function altNameKey(ch) {
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
 let _altIndex = null;  // { byId, byName }: lower-case tvg-id / normalised name
-                       // → [indices], built once per list
+                       // → [indices] (only keys of 2 or more channels),
+                       // built once per list
 function alternateSources(idx) {
   if (_altSources.has(idx)) return _altSources.get(idx);
   const ch = channels[idx];
   const out = [];
   if (ch) {
     if (!_altIndex) {
+      // A key of 1 channel only gives no alternate source. Thus, the index
+      // keeps only the keys of 2 or more channels: the keys and arrays of
+      // all channels used 2.4 MB for 18,640 channels (2026-11-29).
       const byId = new Map(), byName = new Map();
       const add = (m, k, i) => {
         if (!k) return;
         const l = m.get(k);
-        if (l)
-          l.push(i);
+        if (l === undefined)
+          m.set(k, i);
+        else if (typeof l === 'number')
+          m.set(k, [l, i]);
         else
-          m.set(k, [i]);
+          l.push(i);
+      };
+      const multi = (m) => {
+        const out = new Map();
+        for (const [k, l] of m)
+          if (typeof l !== 'number') out.set(k, l);
+        return out;
       };
       for (let i = 0; i < channels.length; i++) {
         const c = channels[i];
         if (!altIsEvent(c)) add(byId, (c.tvgId || '').toLowerCase(), i);
         add(byName, altNameKey(c), i);
       }
-      _altIndex = {byId, byName};
+      _altIndex = {byId: multi(byId), byName: multi(byName)};
     }
     // Event channels can share 1 EPG id, but each one is a different event.
     // Thus, find the versions of an event channel by the name only, with the
@@ -741,8 +800,8 @@ function recentChannels() {
 function favoriteChannels() {
   const out = [];
   for (const id of favoriteIds) {
-    const l = _chansByFavId.get(id);
-    if (l) out.push(l[0]);
+    const ch = chanByFavId(id);
+    if (ch) out.push(ch);
   }  // a URL listed twice is still one favorite
   return out;
 }
@@ -1257,6 +1316,8 @@ function getNextProgramme(tvgId, ch) {
 // file. When a limit stops the parse, the toast and the log tell you.
 const EPG_M3U_MAX_BYTES = 200 * 1048576;
 const EPG_M3U_MAX_PROGS = 150000;
+// The minimum time between 2 progress texts of the M3U EPG load
+const EPG_PROGRESS_MS = 500;
 async function loadEPG(url) {
   if (epgLoading) return;
   epgLoading = true;
@@ -1281,6 +1342,7 @@ async function loadEPG(url) {
   let bytesRead = 0;
   let cut = '';          // why the parse stopped before the end of the file
   let elementCount = 0;  // all <programme> elements, for the yields
+  let progressAt = 0;    // the time of the last progress text
   // The last kept program of each channel with no stop attribute. If a later
   // program of the channel starts before the window, the waiting program
   // stops before the window too, and the parse removes it at once. Thus, past
@@ -1400,10 +1462,17 @@ async function loadEPG(url) {
         // count of kept programs stayed at a multiple of 128 for the elements
         // out of the window, and each of these elements yielded.
         if (++elementCount % 512 === 0) {
-          const _progMsg = `${(bytesRead / 1048576).toFixed(1)} MB — ${
-              programmeCount.toLocaleString()} programs …`;
-          statusArea.innerText = `📅 EPG: ${_progMsg}`;
-          showEPGToast(_progMsg, 'loading');
+          // The text changes a maximum of 1 time in EPG_PROGRESS_MS. Before,
+          // each yield wrote the status and the toast (approximately 270
+          // times for 140,000 programs), and each write made a new frame.
+          const tNow = Date.now();
+          if (tNow - progressAt >= EPG_PROGRESS_MS) {
+            progressAt = tNow;
+            const _progMsg = `${(bytesRead / 1048576).toFixed(1)} MB — ${
+                programmeCount.toLocaleString()} programs …`;
+            statusArea.textContent = `📅 EPG: ${_progMsg}`;
+            showEPGToast(_progMsg, 'loading');
+          }
           await new Promise(r => setTimeout(r, 0));
           // goToHomeScreen or a new load aborted this parse
           if (ctl.signal.aborted) return;

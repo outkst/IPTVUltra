@@ -439,8 +439,7 @@ function replaceChannelList(parsed) {
   const mapCh = (ch) => {
     if (!ch) return -1;
     if (ch.url && _chanByUrl.has(ch.url)) return _chanByUrl.get(ch.url);
-    const l = _chansByFavId.get(favIdOf(ch, -1));
-    return l && l.length ? channelIndexMap.get(l[0]) : -1;
+    return chanIndexByFavId(favIdOf(ch, -1));
   };
   const mapIdx = (i) => (i >= 0 ? mapCh(old[i]) : -1);
   const hadPlaying = currentChannelIndex >= 0;
@@ -649,8 +648,21 @@ function fmtAge(ts) {
  * @return {string} The URL.
  */
 function xtreamLiveUrl(base, username, password, streamId) {
+  return xtreamLiveUrlPrefix(base, username, password) + streamId + '.m3u8';
+}
+
+/**
+ * Gives the start of the HLS URL of an Xtream live channel, with the user
+ * name and the password in URL encoding. A list of 18,000 channels encodes
+ * them 1 time.
+ * @param {string} base The server address, with no slash at the end.
+ * @param {string} username The user name.
+ * @param {string} password The password.
+ * @return {string} The URL to the slash before the stream ID.
+ */
+function xtreamLiveUrlPrefix(base, username, password) {
   return `${base}/live/${encodeURIComponent(username)}/${
-      encodeURIComponent(password)}/${streamId}.m3u8`;
+      encodeURIComponent(password)}/`;
 }
 
 // ----- Loading playlists -----

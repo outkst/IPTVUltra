@@ -603,51 +603,124 @@ function renderSettings() {
   settingsFocusIdx =
       at >= 0 ? at : Math.max(0, Math.min(settingsFocusIdx, foc.length - 1));
   const focusedId = foc[settingsFocusIdx];
-  list.innerHTML = '';
+  settingsListClicks(list);
+  // Each row element stays. A row gets new HTML only when its text changes,
+  // and the row elements move only when the sequence of the rows changes.
+  const old = new Map();
+  for (const el of list.children)
+    if (el.dataset.id) old.set(el.dataset.id, el);
+  let prev = null;
   for (const r of rows) {
-    const row = document.createElement('div');
-    row.className = 'settings-row' + (r.disabled ? ' disabled' : '') +
+    let row = old.get(r.id);
+    if (row)
+      old.delete(r.id);
+    else {
+      row = document.createElement('div');
+      row.dataset.id = r.id;
+    }
+    const cls = 'settings-row' + (r.disabled ? ' disabled' : '') +
         (r.id === focusedId ? ' focused' : '');
-    row.dataset.id = r.id;
-    let valueHtml;
-    if (r.type === 'choice') {
-      const o = r.options.find(x => x.v === r.get()) || r.options[0];
-      valueHtml = `<button class="settings-arrow" data-dir="-1" aria-label="Previous">◀</button><span class="settings-val">${
-          escapeHtml(
-              o.label)}</span><button class="settings-arrow" data-dir="1" aria-label="Next">▶</button>`;
-    } else if (r.type === 'toggle') {
-      const on = !!r.get();
-      valueHtml = `<span class="settings-switch${
-          on ?
-              ' on' :
-              ''}"><span class="settings-knob"></span></span><span class="settings-val">${
-          on ? 'On' : 'Off'}</span>`;
-    } else {
-      valueHtml = `<button class="settings-action">${
-          escapeHtml(r.button || 'Go')}</button>`;
+    if (row.className !== cls) row.className = cls;
+    const html = settingsRowHtml(r);
+    if (row._html !== html) {
+      row.innerHTML = html;
+      row._html = html;
     }
-    row.innerHTML = `<div class="settings-label"><div class="settings-name">${
-        escapeHtml(r.label)}</div>${
-        r.sub ? `<div class="settings-sub">${escapeHtml(r.sub)}</div>` :
-                ''}</div><div class="settings-value">${valueHtml}</div>`;
-    if (!r.disabled) {
-      row.querySelectorAll('.settings-arrow')
-          .forEach(b => b.addEventListener('click', e => {
-            e.stopPropagation();
-            settingsFocusIdx = foc.indexOf(r.id);
-            settingsChange(r, +b.dataset.dir);
-          }));
-      row.addEventListener('click', () => {
-        settingsFocusIdx = foc.indexOf(r.id);
-        settingsActivate(r);
-      });
-    }
-    list.appendChild(row);
+    const at = prev ? prev.nextSibling : list.firstChild;
+    if (at !== row) list.insertBefore(row, at);
+    prev = row;
   }
+  for (const el of old.values()) el.remove();
+  for (const el of [...list.children])
+    if (!el.dataset.id) el.remove();
+  settingsShowFocus(list, focusedId);
+}
+/**
+ * Gives the HTML of the label and the value of a Settings row.
+ * @param {!Object} r The row of settingsRows().
+ * @return {string}
+ */
+function settingsRowHtml(r) {
+  let valueHtml;
+  if (r.type === 'choice') {
+    const o = r.options.find(x => x.v === r.get()) || r.options[0];
+    valueHtml = `<button class="settings-arrow" data-dir="-1" aria-label="Previous">◀</button><span class="settings-val">${
+        escapeHtml(
+            o.label)}</span><button class="settings-arrow" data-dir="1" aria-label="Next">▶</button>`;
+  } else if (r.type === 'toggle') {
+    const on = !!r.get();
+    valueHtml = `<span class="settings-switch${
+        on ?
+            ' on' :
+            ''}"><span class="settings-knob"></span></span><span class="settings-val">${
+        on ? 'On' : 'Off'}</span>`;
+  } else {
+    valueHtml = `<button class="settings-action">${
+        escapeHtml(r.button || 'Go')}</button>`;
+  }
+  return `<div class="settings-label"><div class="settings-name">${
+      escapeHtml(r.label)}</div>${
+      r.sub ? `<div class="settings-sub">${escapeHtml(r.sub)}</div>` :
+              ''}</div><div class="settings-value">${valueHtml}</div>`;
+}
+/**
+ * Adds 1 click listener to the Settings list. The listener finds the row at
+ * the time of the click, thus a row element can stay when its row changes.
+ * @param {!Element} list The `#settingsList` element.
+ */
+function settingsListClicks(list) {
+  if (list._clicks) return;
+  list._clicks = true;
+  list.addEventListener('click', e => {
+    const el = e.target.closest('.settings-row');
+    if (!el || !list.contains(el)) return;
+    const rows = _settingsRowsCache || settingsRows();
+    const r = rows.find(x => x.id === el.dataset.id);
+    if (!r || r.disabled) return;
+    const at = settingsFocusables(rows).indexOf(r.id);
+    if (at >= 0) settingsFocusIdx = at;
+    const arrow = e.target.closest('.settings-arrow');
+    if (arrow)
+      settingsChange(r, +arrow.dataset.dir);
+    else
+      settingsActivate(r);
+  });
+}
+/**
+ * Puts the `focused` class on 1 row (or on the Close button) and scrolls the
+ * row into view.
+ * @param {!Element} list The `#settingsList` element.
+ * @param {string} focusedId The ID of the focused row, or 'close'.
+ */
+function settingsShowFocus(list, focusedId) {
+  for (const el of list.querySelectorAll('.settings-row.focused'))
+    if (el.dataset.id !== focusedId) el.classList.remove('focused');
+  let f = null;
+  for (const el of list.children)
+    if (el.dataset.id === focusedId) f = el;
+  if (f) f.classList.add('focused');
   const closeBtn = document.getElementById('settingsCloseBtn');
   if (closeBtn) closeBtn.classList.toggle('focused', focusedId === 'close');
-  const f = list.querySelector('.settings-row.focused');
   if (f) f.scrollIntoView({block: 'nearest'});
+}
+/**
+ * Moves the focus of the Settings overlay up or down. The rows do not change,
+ * thus the overlay is not made again.
+ * @param {number} dir -1 (up) or 1 (down).
+ */
+function settingsMoveFocus(dir) {
+  const list = document.getElementById('settingsList');
+  // A disabled row that kept the focus leaves the list at the next render
+  if (!list || !_settingsRowsCache || _settingsKeepId) {
+    const n = settingsFocusables(_settingsRowsCache || settingsRows()).length;
+    settingsFocusIdx = Math.max(0, Math.min(n - 1, settingsFocusIdx + dir));
+    renderSettings();
+    return;
+  }
+  const foc = settingsFocusables(_settingsRowsCache);
+  settingsFocusIdx =
+      Math.max(0, Math.min(foc.length - 1, settingsFocusIdx + dir));
+  settingsShowFocus(list, foc[settingsFocusIdx]);
 }
 const SETTINGS_NO_REPEAT =
     new Set(['liveBuffer', 'liveEngine', 'avSync', 'xtXmltv']);
@@ -677,12 +750,10 @@ function handleSettingsKey(e) {
   const row = rows.find(r => r.id === id);
   if (k === 'ArrowUp' || kc === 38) {
     e.preventDefault();
-    settingsFocusIdx = Math.max(0, settingsFocusIdx - 1);
-    renderSettings();
+    settingsMoveFocus(-1);
   } else if (k === 'ArrowDown' || kc === 40) {
     e.preventDefault();
-    settingsFocusIdx = Math.min(foc.length - 1, settingsFocusIdx + 1);
-    renderSettings();
+    settingsMoveFocus(1);
   } else if (
       k === 'ArrowLeft' || kc === 37 || k === 'ArrowRight' || kc === 39) {
     e.preventDefault();
