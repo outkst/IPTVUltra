@@ -1391,8 +1391,12 @@ function pumpEpgQueue() {
     _epgPrefetchActive = false;
     // The status line of the playing channel replaces the progress text, also
     // when some favorites have no guide data
-    if (currentChannelIndex >= 0 && channels[currentChannelIndex])
+    // A catch-up keeps its own status line.
+    if (!catchup && currentChannelIndex >= 0 && channels[currentChannelIndex])
       statusArea.innerText = `▶️ ${channels[currentChannelIndex].name}`;
+    // Change the toast only while it shows the progress text of the prefetch.
+    // A different toast (XMLTV download, stream error) stays.
+    if (!epgFavToastShown()) return;
     if (left.length) {
       hideEPGToast(0);
       return;
@@ -1636,10 +1640,22 @@ function prefetchFavoritesEpg() {
   _epgPrefetchActive = true;
   _epgFavRescans = 0;
   _epgFavPending = ids;
-  showEPGToast(
-      `Loading guide for ${ids.length.toLocaleString()} favorites …`,
-      'loading');
+  _epgFavToastText =
+      `Loading guide for ${ids.length.toLocaleString()} favorites …`;
+  showEPGToast(_epgFavToastText, 'loading');
   epgFeedFavorites();
+}
+// The progress text of the favorites prefetch, '' when there is none
+let _epgFavToastText = '';
+// Gives true if the toast on the screen is the progress toast of the prefetch
+function epgFavToastShown() {
+  const toast = document.getElementById('epgToast');
+  const msgEl = document.getElementById('epgToastMsg');
+  const own = !!_epgFavToastText && !!toast && !!msgEl &&
+      toast.classList.contains('epg-toast--visible') &&
+      msgEl.textContent === _epgFavToastText;
+  _epgFavToastText = '';
+  return own;
 }
 
 // ----- XMLTV for an Xtream playlist -----

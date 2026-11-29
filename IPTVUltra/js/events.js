@@ -131,6 +131,9 @@ if (vodPlayerEl) {
     barEl.addEventListener('click', e => {
       e.stopPropagation();
       if (!vodPlay.active) return;
+      // The Up Next card: the episode ended. Do not start it again behind the
+      // card.
+      if (vodNextVisible()) return;
       const r = barEl.getBoundingClientRect();
       const f =
           Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));

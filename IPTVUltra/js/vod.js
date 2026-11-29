@@ -660,6 +660,7 @@ function resetVodState(showSwitch) {
   vodRecent = null;
   seriesRecent = null;
   _vodAllLoading = {};
+  _vodHomeWait = null;
   vodInfoCache.clear();
   seriesInfoCache.clear();
   vodNav.screen = 'home';
@@ -999,11 +1000,17 @@ function renderVodHome() {
       vodMode === 'movies' ? '🎬 Movies' : '📺 Series',
       `${visibleAll ? visibleAll.length.toLocaleString() + ' titles · ' : ''}${
           cats.length} categories`);
+  // Keep the focus on the same row when a row becomes focusable or not
+  // focusable (for example, Recently Added after the catalog load).
+  const prevKey = (vodHomeFocusRows()[vodNav.homeRow] || {}).key;
   const rows = vodHomeRows();
   vodNav.homeRows = rows;
   home.innerHTML = '';
   const focusRows = rows.filter(r => r.items.length);
-  if (vodNav.homeRow >= focusRows.length)
+  const keyRow = prevKey ? focusRows.findIndex(r => r.key === prevKey) : -1;
+  if (keyRow >= 0)
+    vodNav.homeRow = keyRow;
+  else if (vodNav.homeRow >= focusRows.length)
     vodNav.homeRow = Math.max(0, focusRows.length - 1);
   rows.forEach(r => {
     const sec = el('div', 'vod-row');
@@ -1035,6 +1042,10 @@ function renderVodHome() {
             const r = home.querySelector('.vod-strip-empty');
             if (r) r.textContent = 'Recently Added unavailable';
           }
+        })
+        .finally(() => {
+          // Release the promise, because it keeps the full catalog.
+          if (_vodHomeWait === allLoad) _vodHomeWait = null;
         });
   }
   updateVodHomeFocus();
