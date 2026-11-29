@@ -603,9 +603,11 @@ function handleVodPlayerKey(e, up, down, left, right, enter) {
       return;
     }
     // Channel surfing: Down on the bar starts it, then Up/Down move the
-    // preview. Do not start a surf during a Left or Right hold.
+    // preview. Do not start a surf during a Left or Right hold, or while
+    // Left or Right is down before the hold starts (_holdKeyDir).
     if ((up || down) &&
-        (surf.active || (down && player.focus === 'bar' && !_isHolding()))) {
+        (surf.active ||
+         (down && player.focus === 'bar' && !_isHolding() && !_holdKeyDir))) {
       e.preventDefault();
       surfStep(down ? 1 : -1);
       return;

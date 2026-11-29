@@ -780,7 +780,10 @@ function buildEPGRow(i) {
     for (const [, el] of epgRenderedRows) el.classList.remove('active');
     row.classList.add('active');
     selectChannel(origIdx);
-    updateEPGInfoPanel(ch);
+    // Show the channel that plays (with "Best version automatically", a
+    // different version), the same channel as the minute tick
+    const cur = channels[currentChannelIndex];
+    updateEPGInfoPanel(cur || ch);
   });
   return row;
 }
@@ -2225,7 +2228,8 @@ function epgMinuteTick() {
       const ch = currentFilteredChannels[idx];
       const span = el.querySelector('.channel-epg');
       if (!ch || !span) continue;
-      const p = getCurrentProgramme(ch.tvgId);
+      // The same call as renderChannelList: the event of this channel
+      const p = getCurrentProgramme(ch.tvgId, ch);
       span.textContent = p ?
           (p.title.length > 36 ? p.title.substring(0, 34) + '…' : p.title) :
           '';

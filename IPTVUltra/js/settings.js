@@ -288,8 +288,18 @@ function settingsRows() {
       disabled: !_activePlaylistKey || _activePlaylistKey === 'm:demo' ||
           _playlistRefreshing === _activePlaylistKey,
       run: () => {
-        showEPGToast('Refreshing playlist …', 'loading', 'Playlist');
-        refreshPlaylistInBackground(true).then(() => renderSettings());
+        const msg = 'Refreshing playlist …';
+        showEPGToast(msg, 'loading', 'Playlist');
+        refreshPlaylistInBackground(true).then(() => {
+          // Some results show no toast (for example, a reply with no
+          // channels). Then remove the loading toast, if it is on the screen.
+          const toast = document.getElementById('epgToast');
+          const msgEl = document.getElementById('epgToastMsg');
+          if (toast && msgEl && msgEl.textContent === msg &&
+              toast.classList.contains('epg-toast--loading'))
+            hideEPGToast();
+          renderSettings();
+        });
         renderSettings();
       }
     },
@@ -701,6 +711,7 @@ function openSettings() {
   ov.classList.remove('hidden');
   if (document.activeElement && document.activeElement.blur)
     document.activeElement.blur();
+  vodLeaveSearchZone();
 }
 function closeSettings() {
   const ov = document.getElementById('settingsOverlay');

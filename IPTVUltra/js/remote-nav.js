@@ -248,6 +248,13 @@ function selectEPGFocusedChannel() {
   // Programme cursor on a past programme of a catch-up channel: play it from
   // the archive
   const p = epgFocusedProg();
+  // OK on the program that plays as a catch-up opens the player. Do not load
+  // the archive again: the position goes back to the start, and the provider
+  // can refuse a second connection.
+  if (catchup && p && catchup.chIdx === idx && catchup.prog.start === p.start) {
+    toggleLivePlayer();
+    return;
+  }
   if (p && progIsCatchup(ch, p, Date.now())) {
     startCatchup(idx, p);
     return;

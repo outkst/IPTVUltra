@@ -142,6 +142,7 @@ function openVodSort() {
   const ov = document.getElementById('vodSortOverlay');
   if (!ov) return;
   vodSortOpen = true;
+  vodLeaveSearchZone();
   const genres = vodGenreOptions(vodNav.baseItems);
   _vodSortRows =
       VOD_SORTS.map(s => ({kind: 'sort', v: s.v, label: s.label}))
@@ -937,6 +938,13 @@ function focusVodSearch() {
   refreshVodFocus();
   const si = document.getElementById('vodSearchInput');
   si.focus();
+}
+// An overlay takes the focus from the search box. Move the VOD zone to the
+// content, so that the grid or the home rows show the focus mark again.
+function vodLeaveSearchZone() {
+  if (vodMode === 'live' || vodNav.zone !== 'search') return;
+  vodNav.zone = 'content';
+  refreshVodFocus();
 }
 
 // ── home rows ────────────────────────────────────────────────

@@ -485,7 +485,9 @@ document.addEventListener('keydown', (e) => {
   const capturedDir = _holdKeyDir, pressAt = _holdKeyStart;
   setTimeout(() => {
     // Only the same press: not the second tap of a quick double tap
-    if (_holdKeyDir === capturedDir && _holdKeyStart === pressAt)
+    // Not during a surf: the banner shows a different channel
+    if (_holdKeyDir === capturedDir && _holdKeyStart === pressAt &&
+        !(livePlayer.active && surf.active))
       _startHold(capturedDir);
   }, HOLD_THRESHOLD_MS);
 }, true);
