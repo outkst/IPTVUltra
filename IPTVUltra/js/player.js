@@ -309,8 +309,8 @@ function updateLiveOsd() {
   if (sc) {
     // Channel surfing: the banner describes the previewed channel, not the one
     // playing
-    const now = getCurrentProgramme(sc.tvgId),
-          next = getNextProgramme(sc.tvgId);
+    const now = getCurrentProgramme(sc.tvgId, sc),
+          next = getNextProgramme(sc.tvgId, sc);
     document.getElementById('vodOsdTitle').textContent =
         `${chDisplayNum(sc, getChannelIndex(sc))}  ${sc.name}`;
     document.getElementById('vodOsdSub').textContent = [
@@ -340,7 +340,7 @@ function updateLiveOsd() {
       _stepWall !== null                ? _stepWall :
       liveEngineActive() ? liveWallTimeAt(videoPlayer.currentTime || 0) :
                            nowMs;
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const pi = _epgBinarySearch(progs, posMs);
   const now = pi >= 0 && progs[pi].stop > posMs ? progs[pi] : null;
   const next = progs[pi + 1] || null;

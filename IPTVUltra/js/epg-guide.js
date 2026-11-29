@@ -551,7 +551,7 @@ function liveWallTimeAt(t) {
 // But the archive has the first part of that program. Thus, the value is
 // correct only for a program that stopped.
 function archiveProgAt(ch, ms, now) {
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const p = progs.find(x => !x.fromName && x.start <= ms && ms < x.stop);
   if (p) {
     if (p.hasArchive === false && p.stop <= now) return null;
@@ -685,7 +685,7 @@ const EPG_DESC_MAX = 160;
 // Programme blocks (or the placeholder) for one channel over the current window
 function epgProgsHtml(ch) {
   const now = Date.now();
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const parts =
       [`<div class="epg-progs-clip"><div class="epg-progs" style="width:${
           _epgTotalGuideW}px;transform:translateX(${- _epgX}px)">`];
@@ -1191,7 +1191,7 @@ function updateEPGInfoPanel(ch) {
   }
 
   const nowPlayingLabel = document.getElementById('epgInfoNowPlayingLabel');
-  const curr = getCurrentProgramme(ch.tvgId);
+  const curr = getCurrentProgramme(ch.tvgId, ch);
   if (curr) {
     const minsLeft = Math.max(0, Math.ceil((curr.stop - Date.now()) / 60000));
     time.textContent = `${formatClock(curr.start)} – ${
@@ -1212,7 +1212,7 @@ function updateEPGInfoPanel(ch) {
   const nextTimeEl = document.getElementById('epgInfoNextTime');
   const nextTitleEl = document.getElementById('epgInfoNextTitle');
   const nextDescEl = document.getElementById('epgInfoNextDesc');
-  const next = getNextProgramme(ch.tvgId);
+  const next = getNextProgramme(ch.tvgId, ch);
   if (upNextEl && next) {
     nextTimeEl.textContent =
         `${formatClock(next.start)} – ${formatClock(next.stop)}`;
@@ -2182,7 +2182,7 @@ function epgTickRowBlocks(el, ch, now) {
     if (stop > now) continue;
     if (!cl.contains('past')) {
       // Find the program for its hasArchive value.
-      if (!progs) progs = (ch && epgProgsOf(ch.tvgId)) || [];
+      if (!progs) progs = (ch && epgProgsOf(ch.tvgId, ch)) || [];
       const j = _epgBinarySearch(progs, start);
       const p = j >= 0 && progs[j].start === start ? progs[j] : {start, stop};
       cl.add('past');

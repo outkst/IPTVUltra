@@ -2163,7 +2163,8 @@ function _stopHold() {
       umsCall(
           'setPlayRate',
           {mediaId: vodPlay.ums.mediaId, playRate: 1, audioOutput: true});
-    videoPlayer.play().catch(() => {});
+    // An ended file stays ended: play() starts it again from 0
+    if (!videoPlayer.ended) videoPlayer.play().catch(() => {});
     if (vodPlay.active) showVodOsd();
     return;
   }
@@ -2188,7 +2189,7 @@ function _stopHold() {
     if (playerActive()) showVodOsd();
     return;
   }
-  videoPlayer.play().catch(() => {});
+  if (!videoPlayer.ended) videoPlayer.play().catch(() => {});
 }
 
 /**

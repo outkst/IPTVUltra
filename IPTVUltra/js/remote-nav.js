@@ -76,7 +76,7 @@ function epgCursorTime() {
 function epgFocusedProgs() {
   const ch = currentFilteredChannels[epgFocusedRowIdx];
   if (!ch) return {ch: null, progs: []};
-  return {ch, progs: epgProgsOf(ch.tvgId) || []};
+  return {ch, progs: epgProgsOf(ch.tvgId, ch) || []};
 }
 function epgFocusedProg() {
   const {progs} = epgFocusedProgs();
