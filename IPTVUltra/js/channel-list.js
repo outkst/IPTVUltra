@@ -53,6 +53,8 @@ function isPinnedGroup(g) {
 // (reorder / remove) ----- The same overlay serves both: `catsMode` is 'cats'
 // (group names) or 'favs' (favorite ids in the user's order)
 let catsOpen = false, catsFocus = 0, _catsNames = [], catsMode = 'cats';
+// Favorite id → the number of channels with that id (openCatsManager)
+let _catsFavCount = new Map();
 function openCatsManager(mode) {
   catsMode = mode === 'favs' ? 'favs' : 'cats';
   if (!_activePlaylistKey ||
@@ -62,8 +64,16 @@ function openCatsManager(mode) {
   if (!ov) return;
   if (catsMode === 'favs') {
     _catsNames = [...favoriteIds].filter(
-        id => _chansByFavId.has(id));  // favorites present in this playlist
+        id => chanIndexByFavId(id) >= 0);  // favorites present in this playlist
     if (!_catsNames.length) return;
+    // The number of channels with each favorite id, for the labels. The app
+    // counts them 1 time when the manager opens.
+    const want = new Set(_catsNames);
+    _catsFavCount = new Map();
+    for (let i = 0; i < channels.length; i++) {
+      const id = favIdOf(channels[i], i);
+      if (want.has(id)) _catsFavCount.set(id, (_catsFavCount.get(id) || 0) + 1);
+    }
     catsFocus = 0;
   } else {
     _catsNames = sortGroupNames(allGroupNames());
@@ -101,10 +111,10 @@ function closeCatsManager() {
   refreshCurrentView();
 }
 function catsFavLabel(id) {
-  const l = _chansByFavId.get(id) || [];
-  return l.length ?
-      (l.length > 1 ? `${l[0].name} (+${l.length - 1})` : l[0].name) :
-      id;
+  const ch = chanByFavId(id);
+  if (!ch) return id;
+  const n = _catsFavCount.get(id) || 1;
+  return n > 1 ? `${ch.name} (+${n - 1})` : ch.name;
 }
 function saveCatsState() {
   if (!_activePlaylistKey) return;
@@ -161,8 +171,8 @@ function noteFavoriteChanges(before, after) {
   const added = [...after].filter(id => !prev.has(id));
   const removed = before.filter(id => !after.has(id));
   const name = (id) => {
-    const l = _chansByFavId.get(id);
-    return l && l[0] ? l[0].name : redactCredentials(id);
+    const ch = chanByFavId(id);
+    return ch ? ch.name : redactCredentials(id);
   };
   for (const [what, ids] of [['added', added], ['removed', removed]]) {
     if (!ids.length) continue;
