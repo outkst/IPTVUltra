@@ -1673,7 +1673,8 @@ const XMLTV_BACK_MS = 3600000;
 const XMLTV_AHEAD_MS = 24 * 3600000;
 const XMLTV_REFRESH_MS = 12 * 3600000;  // the file has data for about 27 h
 const XMLTV_RETRY_MS = 30 * 60000;
-const XMLTV_START_DELAY_MS = 4000;  // after the channel list, before the fetch
+// The e2e suite sets a shorter time (`let`, not `const`).
+let XMLTV_START_DELAY_MS = 4000;  // after the channel list, before the fetch
 const XMLTV_MAX_PROGS = 150000;
 const XMLTV_SLICE_MS = 8;  // processor time of the parser before it yields
 const XMLTV_DESC_MAX = 160;
@@ -1778,11 +1779,14 @@ async function xmltvRestore() {
       Date.now() - rec.at > XMLTV_AHEAD_MS)
     return 0;
   let chans = null;
+  const live = () => gen === _xmltv.gen && _activePlaylistKey === key;
   try {
-    chans = rec.v === 2 ? xmltvUnpack(rec.json) : rec.chans;
+    chans = rec.v === 3 ? await xmltvUnpack(rec.parts, live) :
+        rec.v === 2     ? await xmltvUnpack([rec.json], live) :
+                          rec.chans;
   } catch (_) { /* a damaged record: download again */
   }
-  if (!Array.isArray(chans)) return 0;
+  if (!live() || !Array.isArray(chans)) return 0;
   const from = Date.now() - XMLTV_BACK_MS;
   const data = new Map();
   for (const [k, progs] of chans) {
@@ -1795,39 +1799,83 @@ async function xmltvRestore() {
 }
 
 /**
- * Writes the XMLTV data as 1 JSON string for the cache. IndexedDB copies 1
- * string much faster than 90,000 objects: the copy of the objects took
- * 492 ms in headless Chrome with a CPU 4 times slower (2026-11-26).
- * @param {!Map<string, !Array<!Object>>} data
- * @return {string} `[[key, [start, stop, title, desc, ...]], ...]`.
+ * Gives the TV time for other work when the task ran for
+ *
+ * XMLTV_PAUSE_AFTER_MS. A pause after each part made the unpack 4 times
+ *
+ * slower in headless Chrome with a CPU 4 times slower.
+ * @param {{t: number}}
+ * pause The start time of the task.
+ * @param {function(): boolean} live Gives
+ * false when the data is old.
+ * @return {!Promise<boolean>} The value of
+ * `live`.
  */
-function xmltvPack(data) {
-  const out = [];
+async function xmltvPause(pause, live) {
+  if (performance.now() - pause.t < XMLTV_PAUSE_AFTER_MS) return true;
+  await new Promise(r => setTimeout(r, 0));
+  pause.t = performance.now();
+  return live();
+}
+const XMLTV_PAUSE_AFTER_MS = 30;
+
+// The number of channels in 1 JSON string of the XMLTV cache. 1 string for
+// all channels gave 1 long task: on the C4, xmltvPack took 277 ms and
+// xmltvUnpack 344 ms for 3,353 channels (2026-11-26).
+const XMLTV_PACK_CHANNELS = 200;
+
+/**
+ * Writes the XMLTV data as JSON strings for the cache, with a pause after
+ * each string. IndexedDB copies strings much faster than 90,000 objects: the
+ * copy of the objects took 492 ms in headless Chrome with a CPU 4 times
+ * slower (2026-11-26).
+ * @param {!Map<string, !Array<!Object>>} data
+ * @param {function(): boolean} live Gives false when the data is old.
+ * @return {!Promise<?Array<string>>} Strings of
+ *     `[[key, [start, stop, title, desc, ...]], ...]`, or null when `live`
+ *     gave false.
+ */
+async function xmltvPack(data, live) {
+  const pause = {t: performance.now()};
+  const parts = [];
+  let out = [];
   for (const [k, progs] of data) {
     const flat = [];
     for (const p of progs) flat.push(p.start, p.stop, p.title, p.desc);
     out.push([k, flat]);
+    if (out.length >= XMLTV_PACK_CHANNELS) {
+      parts.push(JSON.stringify(out));
+      out = [];
+      if (!(await xmltvPause(pause, live))) return null;
+    }
   }
-  return JSON.stringify(out);
+  if (out.length) parts.push(JSON.stringify(out));
+  return parts;
 }
 
 /**
- * Reads the JSON string of xmltvPack.
- * @param {string} json
- * @return {!Array<!Array>} `[[key, programs], ...]`.
+ * Reads the JSON strings of xmltvPack, with a pause after each string.
+ * @param {!Array<string>} parts
+ * @param {function(): boolean} live Gives false when the data is old.
+ * @return {!Promise<?Array<!Array>>} `[[key, programs], ...]`, or null when
+ *     `live` gave false.
  */
-function xmltvUnpack(json) {
+async function xmltvUnpack(parts, live) {
+  const pause = {t: performance.now()};
   const out = [];
-  for (const [k, flat] of JSON.parse(json)) {
-    const progs = [];
-    for (let i = 0; i + 3 < flat.length; i += 4)
-      progs.push({
-        start: flat[i],
-        stop: flat[i + 1],
-        title: flat[i + 2],
-        desc: flat[i + 3]
-      });
-    out.push([k, progs]);
+  for (let n = 0; n < parts.length; n++) {
+    if (n && !(await xmltvPause(pause, live))) return null;
+    for (const [k, flat] of JSON.parse(parts[n])) {
+      const progs = [];
+      for (let i = 0; i + 3 < flat.length; i += 4)
+        progs.push({
+          start: flat[i],
+          stop: flat[i + 1],
+          title: flat[i + 2],
+          desc: flat[i + 3]
+        });
+      out.push([k, progs]);
+    }
   }
   return out;
 }
@@ -1915,13 +1963,11 @@ async function loadXtreamXmltv(urls) {
         `${data.size.toLocaleString()} channels from XMLTV`, 'success',
         'Guide data');
     hideEPGToast(3000);
-    await cachePut('playlists', 'xmltv|' + key, {
-      at: state.at,
-      url: urls.join(' '),
-      v: 2,
-      json: xmltvPack(data),
-      alias: [...alias]
-    });
+    const parts = await xmltvPack(data, live);
+    if (parts)
+      await cachePut(
+          'playlists', 'xmltv|' + key,
+          {at: state.at, url: urls.join(' '), v: 3, parts, alias: [...alias]});
     return data.size;
   } catch (e) {
     if (live()) {

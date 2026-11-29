@@ -202,7 +202,8 @@ function nativeLiveUrl(url) {
 // - For a reload, the loader gives the last good playlist. hls.js sees an
 //   unchanged playlist and reloads it later.
 const HLS_RELAY_NOT_READY = /^\s*Cannot read \S*\.m3u8/;
-const HLS_RELAY_WAIT_MS = 3000;
+// The e2e suite sets a shorter time (`let`, not `const`).
+let HLS_RELAY_WAIT_MS = 3000;
 const HLS_RELAY_WAIT_MAX_MS = 60 * 1000;
 const _hlsLastPlaylist = new Map();  // playlist URL -> last good text
 let _livePlaylistLoader = null;

@@ -375,6 +375,9 @@ function updateLiveOsd() {
     renderPlayerButtons();
   }  // Go live button appears/disappears
 }
+// The time of the banner and the OSD on the screen. The e2e suite sets a
+// shorter time (`let`, not `const`).
+let OSD_HIDE_MS = 3000;
 function showVodOsd() {
   const osd = document.getElementById('vodOsd');
   updateVodOsd();
@@ -390,7 +393,7 @@ function showVodOsd() {
     surfCancel();  // a preview that was not tuned is dropped with the banner
     player.focus = 'bar';  // next Up always starts from the bar
     updatePlayerFocus();
-  }, surf.active ? 5000 : 3000);
+  }, surf.active ? 5000 : OSD_HIDE_MS);
 }
 function hideVodOsd() {
   const osd = document.getElementById('vodOsd');
@@ -2032,7 +2035,8 @@ function onVodError() {
 // correct file. Thus, the app reads the track list and a part of the file
 // with range requests, and counts the blocks of each track. On the C4, the
 // provider accepted the range requests while the episode played.
-const AUDIO_CHECK_DELAY_MS = 8000;  // after the start, not to slow the load
+// The e2e suite sets a shorter time (`let`, not `const`).
+let AUDIO_CHECK_DELAY_MS = 8000;  // after the start, not to slow the load
 const AUDIO_CHECK_HEAD_BYTES = 256 * 1024;
 const AUDIO_CHECK_PART_BYTES = 3 * 1024 * 1024;
 const AUDIO_CHECK_PART_AT = 0.4;   // position of the part in the file

@@ -2,9 +2,18 @@
 const puppeteer = require('puppeteer-core');
 const BASE = 'http://localhost:8765';
 const results = [];
+// With E2E_TIMES=1, each line starts with the seconds since the last check.
+// Then you can find the slow tests.
+const TIMES = !!process.env.E2E_TIMES;
+let lastCheckAt = Date.now();
 const check = (name, ok, info = '') => {
   results.push({name, ok, info});
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${info ? '  — ' + info : ''}`);
+  const now = Date.now();
+  const dt =
+      TIMES ? `${((now - lastCheckAt) / 1000).toFixed(1)}s `.padStart(7) : '';
+  lastCheckAt = now;
+  console.log(
+      `${dt}${ok ? 'PASS' : 'FAIL'}  ${name}${info ? '  — ' + info : ''}`);
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -176,6 +185,20 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     }
   }, text);
   const click = sel => page.$eval(sel, el => el.click());
+  // Shorter app timers, after each page load. The suite waited for each timer
+  // at its full time. These timers change no sequence of the app.
+  const fastTimers = () => page.evaluate(() => {
+    ERROR_RETRY_MS = 500;
+    AUDIO_CHECK_DELAY_MS = 1500;
+    XMLTV_START_DELAY_MS = 500;
+    HLS_RELAY_WAIT_MS = 500;
+  });
+  // The interval of the stall watchdog, for the tests that wait for 7 checks.
+  // A running watchdog starts again with the new interval.
+  const watchdogMs = ms => page.evaluate(ms => {
+    STALL_CHECK_INTERVAL_MS = ms;
+    if (stallWatchdogTimer !== null) startStallWatchdog();
+  }, ms);
 
   await fetch(BASE + '/__reset');  // server may have been running across runs
   await page.goto(BASE + '/', {waitUntil: 'load'});
@@ -188,6 +211,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
         'iptv_settings', JSON.stringify({liveBuffer: 0, schema: 3}));
   });
   await page.reload({waitUntil: 'load'});
+  await fastTimers();
   check(
       'webOS library loaded',
       await page.evaluate(
@@ -387,6 +411,21 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
         return n === 3 && xmltvData.size === 3 &&
             /cache/.test(_xmltv.info);
       }, BASE + '/xmltv.xml.gz'));
+  check(
+      'XMLTV cache: parts of 200 channels, a pause after 30 ms, same data',
+      await page.evaluate(async () => {
+        const data = new Map();
+        for (let i = 0; i < 450; i++)
+          data.set(
+              'c' + i, [{start: i, stop: i + 1, title: 't' + i, desc: ''}]);
+        const parts = await xmltvPack(data, () => true);
+        const back = await xmltvUnpack(parts, () => true);
+        const old = await xmltvPause({t: performance.now() - 1000}, () => 0);
+        const soon = await xmltvPause({t: performance.now()}, () => 0);
+        return parts.length === 3 && back.length === 450 &&
+            back[449][0] === 'c449' && back[449][1][0].title === 't449' &&
+            back[449][1][0].stop === 450 && old === 0 && soon === true;
+      }));
   await page.evaluate((u) => {
     xmltvSetSource(u);
     xmltvStart();
@@ -3382,6 +3421,8 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   await fetch(BASE + '/__cons?active=1&max=1');
   await page.evaluate(() => {
     _consRecheckMs = 1500;
+    // The retries of the stream must continue until the second check
+    ERROR_RETRY_MS = 2500;
     window.__savedUrl6 = channels[6].url;
     channels[6].url = 'http://localhost:8765/busy-account/live.m3u8';
     _consInfo = null;
@@ -3405,6 +3446,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       own.title !== 'Connection limit' && own.cons === '0/1' &&
           own.text === '' && !own.log,
       JSON.stringify(own));
+  await fastTimers();
   // If the recheck gets no answer, the old full result is not confirmed
   const stale = await page.evaluate(async () => {
     const realFetch = window.fetch;
@@ -4097,7 +4139,8 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     window.__blackHls = liveEngine.hls;
     return _reloadAttempts;
   });
-  await sleep(14000);
+  await watchdogMs(400);
+  await sleep(7 * 400);
   const blackAfter = await page.evaluate(
       () => ({
         same: liveEngine.hls === window.__blackHls,
@@ -4106,6 +4149,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
           'black.ts', '/a/video/black.ts?x=1', 'notblack.ts', '/a/seg1.ts'
         ].map(u => HLS_PLACEHOLDER_SEGMENT.test(u))
       }));
+  await watchdogMs(2000);
   check(
       'the watchdog does not reload a black.ts placeholder; the pattern accepts a relative URI',
       blackAfter.same && blackAfter.reloads === blackHls &&
@@ -4266,7 +4310,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       hideEPGToast();
       startVodPlayback(
           {kind: 'movie', item: {id, name: 'Movie ' + id, ext: 'webm'}});
-      await new Promise(r => setTimeout(r, AUDIO_CHECK_DELAY_MS + 2500));
+      await new Promise(r => setTimeout(r, AUDIO_CHECK_DELAY_MS + 1500));
       const o = {noAudio: vodPlay.noAudio, toast: toast()};
       if (stale) {
         // A result for a title that does not play any more: no message
@@ -4568,12 +4612,14 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       reloads: _reloadAttempts
     };
   });
-  await sleep(14000);
+  await watchdogMs(400);
+  await sleep(7 * 400);
   const sblackAfter =
       await page.evaluate(() => ({
                             same: liveEngine.shaka === window.__blackShaka,
                             reloads: _reloadAttempts
                           }));
+  await watchdogMs(2000);
   check(
       'Shaka Player: a black.ts playlist shows "No broadcast" and gets no reload',
       sblack.title === 'No broadcast' && sblack.frame && sblack.placeholder &&
@@ -5326,6 +5372,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     videoPlayer.load();
   });
   await new Promise(r => setTimeout(r, 1000));
+  await watchdogMs(400);
   await page.evaluate(() => {
     const v = videoPlayer;
     clearTimeout(_errRetryTimer);
@@ -5342,7 +5389,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     });
     startStallWatchdog();
   });
-  await new Promise(r => setTimeout(r, 14000));
+  await sleep(7 * 400);
   const slow = await page.evaluate(() => {
     const r = {
       reloads: window.__slow.reloads,
@@ -5358,6 +5405,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     startStallWatchdog();
     return r;
   });
+  await watchdogMs(2000);
   check(
       'watchdog waits for a slow relay (playhead at the buffer end) and does not reload',
       slow.reloads === 0 && slow.attempts === 0 &&
@@ -5406,6 +5454,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     localStorage.setItem('iptv_playlist_state', JSON.stringify(st));
   });
   await page.reload({waitUntil: 'load'});
+  await fastTimers();
   await page
       .waitForFunction(
           () => currentPlaylistType === 'xtream' && epgMode &&
@@ -6275,9 +6324,12 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       JSON.stringify(okHold));
   // After a channel change in the live player, the banner goes after 3 s,
   // also while the new stream loads (paused video). A pause that you start
-  // keeps the banner.
+  // keeps the banner. The test uses a shorter time than the 3 s of the app
+  // (OSD_HIDE_MS).
   const zapOsd = await page.evaluate(async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms));
+    OSD_HIDE_MS = 800;
+    const wait = OSD_HIDE_MS + 300;
     const osd = document.getElementById('vodOsd');
     const shown = () => osd.classList.contains('visible');
     const out = {};
@@ -6289,26 +6341,27 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     enterLongPress();
     videoPlayer.pause();
     out.okAt0 = shown();
-    await sleep(3300);
+    await sleep(wait);
     out.okAt3 = shown();
     // Red, then CH+
     swapToPreviousChannel() && showVodOsd();
     videoPlayer.pause();
-    await sleep(3300);
+    await sleep(wait);
     out.red = shown();
     zapChannel(1);
     videoPlayer.pause();
-    await sleep(3300);
+    await sleep(wait);
     out.ch = shown();
     // A pause that you start keeps the banner
     videoPlayer.play().catch(() => {});
     toggleLivePause();
-    await sleep(3300);
+    await sleep(wait);
     out.paused = shown();
     toggleLivePause();
     _enterDown = false;
     exitLivePlayer();
     window.__vsRestore();
+    OSD_HIDE_MS = 3000;
     return out;
   });
   check(

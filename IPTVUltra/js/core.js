@@ -829,7 +829,8 @@ let audioPanelOpen = false;
 let stallWatchdogTimer = null;
 let stallLastTime = -1;
 let stallCount = 0;
-const STALL_CHECK_INTERVAL_MS = 2000;
+// The e2e suite sets a shorter time (`let`, not `const`).
+let STALL_CHECK_INTERVAL_MS = 2000;
 const STALL_THRESHOLD_CHECKS = 5;  // ~10 s of no progress
 const MAX_AUTO_RELOADS = 3;  // auto-reload budget per channel before giving up
 let _reloadAttempts = 0;
@@ -843,3 +844,6 @@ const STALL_ALIVE_MS = 45 * 1000;
 let _stallBufEnd = 0;
 let _stallBufAt = 0;
 let _errRetryTimer = null;
+// The time before the app starts a stream again after an error event.
+// The e2e suite sets a shorter time (`let`, not `const`).
+let ERROR_RETRY_MS = 2500;
