@@ -308,7 +308,7 @@ videoPlayer.addEventListener('error', function() {
   _errRetryTimer = setTimeout(function() {
     _errRetryTimer = null;
     if (currentChannelIndex === idx) reloadStream(true, 'error retry');
-  }, 2500);
+  }, ERROR_RETRY_MS);
 });
 videoArea.addEventListener('mousemove', showTopControls);
 videoArea.addEventListener('click', function(e) {

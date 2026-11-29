@@ -58,7 +58,8 @@ function startStallWatchdog() {
         stallLastTime = -1;
         noteStreamFail(
             liveEngineName(),
-            `No progress for ${limit * 2} s (readyState ${
+            `No progress for ${
+                limit * STALL_CHECK_INTERVAL_MS / 1000} s (readyState ${
                 videoPlayer.readyState}, t=${t.toFixed(1)} s)`,
             '');
         if (_reloadAttempts >= MAX_AUTO_RELOADS) {

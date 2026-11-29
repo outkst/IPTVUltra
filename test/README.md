@@ -10,8 +10,32 @@ Use these commands:
 cd test
 npm install
 python mock_server.py 3000      # terminal 1: mock provider (user/pass) + app at http://localhost:8765
-node e2e.js                     # terminal 2: runs ~240 checks, exits non-zero on failure
-node load_order.js              # no server needed: checks the load order of IPTVUltra/js/
+node e2e.js                     # terminal 2: 345 checks, exit code 1 on a failure
+node load_order.js              # no server necessary: the load order of IPTVUltra/js/
+```
+
+The argument of `mock_server.py` is the number of live channels.
+
+## Time of the suite
+
+A full run of the suite is approximately 140 s. The tests wait for the timers
+of the app. Thus, the suite sets shorter times after each page load
+(`fastTimers` in `e2e.js`) for these timers:
+
+- The retry after a stream error (`ERROR_RETRY_MS`)
+- The audio data test of a movie (`AUDIO_CHECK_DELAY_MS`)
+- The start of the XMLTV download (`XMLTV_START_DELAY_MS`)
+- The retry of a relay that is not prepared (`HLS_RELAY_WAIT_MS`)
+
+Some tests also set a short interval of the stall watchdog (`watchdogMs`) or a
+short banner time (`OSD_HIDE_MS`). These timers are `let` in the app code, not
+`const`.
+
+To find the slow tests, set `E2E_TIMES`. Then each line starts with the
+seconds since the last check:
+
+```powershell
+$env:E2E_TIMES = '1'; node e2e.js
 ```
 
 ## Load order of the app scripts
