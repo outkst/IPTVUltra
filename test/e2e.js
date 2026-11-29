@@ -3772,11 +3772,114 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   check(
       'per-playlist rows disabled for the demo',
       await page.evaluate(
-          () => [...document.querySelectorAll('.settings-row')]
-                    .filter(r => r.classList.contains('disabled'))
-                    .map(r => r.dataset.id)
+          () => settingsRows()
+                    .filter(r => r.disabled)
+                    .map(r => r.id)
                     .join(',') ===
               'epgTz,epgDst,epgExtra,xtXmltv,startGroup,resume,manageSaved,manageCats,refreshPlaylist'));  // the demo has no per-playlist state, cache or categories
+  // Tabs: Up from the first row goes to the tab bar. On the bar, Left and
+  // Right select a tab. CH+ and CH- select a tab from a row.
+  const tabState = () => page.evaluate(() => ({
+    tab: settingsTab,
+    focus: settingsFocusables(_settingsRowsCache)[settingsFocusIdx],
+    first: settingsFocusables(_settingsRowsCache)[1],
+    rows: [...document.querySelectorAll('#settingsList .settings-row')]
+              .map(r => r.dataset.id)
+              .join(','),
+    bar: [...document.querySelectorAll('.settings-tab.focused')]
+             .map(b => b.dataset.tab)
+             .join(','),
+    disabled: [...document.querySelectorAll('#settingsList .settings-row')]
+                  .filter(r => r.classList.contains('disabled'))
+                  .map(r => r.dataset.id)
+                  .join(','),
+    dataDisabled: settingsVisibleRows()
+                      .filter(r => r.disabled)
+                      .map(r => r.id)
+                      .join(',')
+  }));
+  await page.evaluate(() => settingsFocusRow('textScale'));
+  await key('ArrowUp', 38);
+  await key('ArrowRight', 39);
+  let tb = await tabState();
+  check(
+      'settings tabs: Up goes to the tab bar, Right shows Playlist',
+      tb.tab === 'playlist' && tb.focus === 'tabs' &&
+          tb.bar === 'playlist' && tb.rows.startsWith('startGroup,') &&
+          tb.disabled.startsWith('startGroup,') &&
+          tb.disabled === tb.dataDisabled,
+      JSON.stringify(tb));
+  await key('ArrowDown', 40);
+  await key('ChannelUp', 427);
+  tb = await tabState();
+  check(
+      'settings tabs: CH+ on a row shows Playback, focus on its first row',
+      tb.tab === 'playback' && tb.focus === tb.first &&
+          tb.rows === 'liveBuffer,bestVersion,ppvEvents,autoNext',
+      JSON.stringify(tb));
+  await back();
+  await page.evaluate(() => openSettings());
+  tb = await tabState();
+  check(
+      'settings tabs: the overlay opens again on the last tab',
+      tb.tab === 'playback' && tb.focus === tb.first, JSON.stringify(tb));
+  await key('ChannelDown', 428);
+  await key('ChannelDown', 428);
+  await key('ChannelDown', 428);
+  tb = await tabState();
+  check(
+      'settings tabs: CH- stops at General', tb.tab === 'general',
+      JSON.stringify(tb));
+  check(
+      'settings tabs: Left and Right on the bar ignore a held key',
+      await page.evaluate(() => {
+        settingsSelectTab('general', true);
+        const ev = new KeyboardEvent(
+            'keydown', {key: 'ArrowRight', keyCode: 39, repeat: true});
+        handleSettingsKey(ev);
+        const held = settingsTab;
+        handleSettingsKey(
+            new KeyboardEvent('keydown', {key: 'ArrowRight', keyCode: 39}));
+        const r = held === 'general' && settingsTab === 'playlist' &&
+            document.querySelector('.settings-tab.active')
+                    .getAttribute('aria-selected') === 'true';
+        settingsSelectTab('general');
+        return r;
+      }));
+  check(
+      'settings tabs: a row that no tab lists shows in the last tab',
+      await page.evaluate(() => {
+        const rows = settingsRows;
+        settingsRows = () => rows().concat(
+            [{id: 'zz', type: 'action', label: 'ZZ', run: () => {}}]);
+        settingsTab = 'advanced';
+        const last = settingsVisibleRows().map(r => r.id).pop();
+        settingsTab = 'general';
+        const general = settingsVisibleRows().some(r => r.id === 'zz');
+        settingsRows = rows;
+        return last === 'zz' && !general &&
+            settingsFocusRow('no-such-row') === false &&
+            settingsTab === 'general';
+      }));
+  check(
+      'settings tabs: the Versions card is not 86vh tall, the Settings card is',
+      await page.evaluate(() => {
+        const h = sel =>
+            getComputedStyle(document.querySelector(sel)).height;
+        const ov = document.getElementById('versionsOverlay');
+        ov.classList.remove('hidden');
+        const v = parseFloat(h('#versionsOverlay .settings-card'));
+        ov.classList.add('hidden');
+        const s = parseFloat(h('#settingsOverlay .settings-card'));
+        return v < s && Math.abs(s - innerHeight * 0.86) < 2;
+      }));
+  check(
+      'settings tabs: each row is in 1 tab',
+      await page.evaluate(() => {
+        const ids = SETTINGS_TABS.flatMap(t => t.rows);
+        return ids.length === new Set(ids).size &&
+            settingsRows().every(r => ids.includes(r.id));
+      }));
   await back();
   check(
       'Back closes settings',
@@ -3857,11 +3960,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     favoriteIds.add('x2');
     renderSettings();
   });
-  await page.evaluate(() => {
-    settingsFocusIdx =
-        settingsFocusables(_settingsRowsCache).indexOf('clearFavs');
-    renderSettings();
-  });
+  check(
+      'Clear favorites row gets the focus',
+      await page.evaluate(() => settingsFocusRow('clearFavs')));
   await key('Enter', 13);
   check(
       'Clear favorites opens confirm dialog',
@@ -5541,6 +5642,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       al.name === 'Channel 01234' && al.focus === 1233 && al.rowOk,
       JSON.stringify(al));
   await click('#sideSettingsBtn');
+  await page.evaluate(() => settingsSelectTab('playlist'));
   check(
       'settings opens from the side button in the guide; per-playlist rows enabled',
       await page.evaluate(
@@ -5550,10 +5652,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
               document.querySelector(
                           '.settings-row[data-id="startGroup"] .settings-val')
                       .textContent === 'All Channels'));
-  await page.evaluate(() => {
-    settingsFocusIdx = settingsFocusables(_settingsRowsCache).indexOf('resume');
-    renderSettings();
-  });
+  check(
+      'resume row gets the focus',
+      await page.evaluate(() => settingsFocusRow('resume')));
   await key('ArrowLeft', 37);
   await sleep(100);
   check(

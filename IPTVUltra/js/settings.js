@@ -578,12 +578,144 @@ function settingsRows() {
     },
   ];
 }
+// ── Settings tabs ──
+/**
+ * The tabs of the Settings overlay. Each tab gives the IDs of its rows, in
+ * the sequence of the overlay. A row that is not in a tab does not show.
+ * @const {!Array<{id: string, label: string, rows: !Array<string>}>}
+ */
+const SETTINGS_TABS = [
+  {
+    id: 'general',
+    label: 'General',
+    rows: ['textScale', 'clock', 'autoLoad', 'showAdult']
+  },
+  {
+    id: 'playlist',
+    label: 'Playlist',
+    rows: [
+      'startGroup', 'resume', 'epgTz', 'epgDst', 'epgExtra', 'xtXmltv',
+      'refreshPlaylist', 'manageSaved', 'manageCats', 'manageFavs', 'clearFavs'
+    ]
+  },
+  {
+    id: 'playback',
+    label: 'Playback',
+    rows: ['liveBuffer', 'bestVersion', 'ppvEvents', 'autoNext']
+  },
+  {
+    id: 'subs',
+    label: 'Subtitles & audio',
+    rows: [
+      'subAuto', 'subLang', 'audioLang', 'subSize', 'subColor', 'subOpacity',
+      'subBg', 'subEdge', 'capCase'
+    ]
+  },
+  {id: 'advanced', label: 'Advanced', rows: ['liveEngine', 'avSync', 'diag']},
+];
+/** The tab that shows. The overlay opens on the last tab of this session. */
+let settingsTab = 'general';
+/**
+ * Gives the rows of the tab that shows, in the sequence of the tab.
+ * @return {!Array<!Object>}
+ */
+function settingsVisibleRows() {
+  const tab = SETTINGS_TABS.find(t => t.id === settingsTab) || SETTINGS_TABS[0];
+  const all = settingsRows();
+  const byId = new Map(all.map(r => [r.id, r]));
+  const rows = tab.rows.map(id => byId.get(id)).filter(Boolean);
+  // A row that no tab lists goes at the end of the last tab, thus it shows
+  if (tab === SETTINGS_TABS[SETTINGS_TABS.length - 1])
+    for (const r of all)
+      if (!SETTINGS_TABS.some(t => t.rows.includes(r.id))) rows.push(r);
+  return rows;
+}
+/**
+ * Shows a different tab. The focus goes to the tab bar or to the first row.
+ * @param {string} id The ID of the tab.
+ * @param {boolean} onBar True to keep the focus on the tab bar.
+ */
+function settingsSelectTab(id, onBar) {
+  if (!SETTINGS_TABS.some(t => t.id === id)) return;
+  settingsTab = id;
+  _settingsRowsCache = null;
+  _settingsKeepId = null;
+  settingsFocusIdx = onBar ? 0 : 1;
+  const list = document.getElementById('settingsList');
+  if (list) list.scrollTop = 0;
+  renderSettings();
+}
+/**
+ * Shows the tab that a row is in, and puts the focus on that row.
+ * @param {string} id The ID of the row.
+ * @return {boolean} False when the row cannot get the focus (disabled, or not
+ *     in the overlay). Then the tab and the focus do not change.
+ */
+function settingsFocusRow(id) {
+  const prevTab = settingsTab;
+  const tab = SETTINGS_TABS.find(t => t.rows.includes(id)) ||
+      SETTINGS_TABS[SETTINGS_TABS.length - 1];
+  settingsTab = tab.id;
+  const at = settingsFocusables(settingsVisibleRows()).indexOf(id);
+  if (at < 0) {
+    settingsTab = prevTab;
+    return false;
+  }
+  _settingsRowsCache = null;
+  _settingsKeepId = null;
+  settingsFocusIdx = at;
+  renderSettings();
+  return true;
+}
+/**
+ * Moves to the next or the previous tab.
+ * @param {number} dir -1 (previous) or 1 (next).
+ * @param {boolean} onBar True to keep the focus on the tab bar.
+ */
+function settingsStepTab(dir, onBar) {
+  const i = SETTINGS_TABS.findIndex(t => t.id === settingsTab);
+  const n = i + dir;
+  if (n >= 0 && n < SETTINGS_TABS.length)
+    settingsSelectTab(SETTINGS_TABS[n].id, onBar);
+}
+/**
+ * Makes the buttons of the tab bar 1 time and sets their classes.
+ * @param {boolean} barFocused True when the tab bar has the focus.
+ */
+function renderSettingsTabs(barFocused) {
+  const bar = document.getElementById('settingsTabs');
+  if (!bar) return;
+  if (!bar.children.length) {
+    bar.innerHTML =
+        SETTINGS_TABS
+            .map(
+                t => `<button class="settings-tab" role="tab" data-tab="${
+                    t.id}">${escapeHtml(t.label)}</button>`)
+            .join('');
+    bar.addEventListener('click', e => {
+      const b = e.target.closest('.settings-tab');
+      if (b) settingsSelectTab(b.dataset.tab, true);
+    });
+  }
+  for (const b of bar.children) {
+    const on = b.dataset.tab === settingsTab;
+    b.classList.toggle('active', on);
+    b.classList.toggle('focused', on && barFocused);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
+}
 // A focused row that becomes disabled keeps the focus, but it does nothing.
 // Thus, the cursor does not go to a different setting.
 let _settingsKeepId = null;
+/**
+ * Gives the IDs that can get the focus: the tab bar, the rows, and Close.
+ * @param {!Array<!Object>} rows The rows of the tab that shows.
+ * @return {!Array<string>}
+ */
 function settingsFocusables(rows) {
-  return rows.filter(r => !r.disabled || r.id === _settingsKeepId)
-      .map(r => r.id)
+  return ['tabs']
+      .concat(rows.filter(r => !r.disabled || r.id === _settingsKeepId)
+                  .map(r => r.id))
       .concat(['close']);
 }
 
@@ -594,7 +726,7 @@ function renderSettings() {
   const prevId = _settingsRowsCache ?
       settingsFocusables(_settingsRowsCache)[settingsFocusIdx] :
       null;
-  const rows = settingsRows();
+  const rows = settingsVisibleRows();
   _settingsRowsCache = rows;
   const prevRow = rows.find(r => r.id === prevId);
   _settingsKeepId = prevRow && prevRow.disabled ? prevId : null;
@@ -674,7 +806,7 @@ function settingsListClicks(list) {
   list.addEventListener('click', e => {
     const el = e.target.closest('.settings-row');
     if (!el || !list.contains(el)) return;
-    const rows = _settingsRowsCache || settingsRows();
+    const rows = _settingsRowsCache || settingsVisibleRows();
     const r = rows.find(x => x.id === el.dataset.id);
     if (!r || r.disabled) return;
     const at = settingsFocusables(rows).indexOf(r.id);
@@ -701,6 +833,7 @@ function settingsShowFocus(list, focusedId) {
   if (f) f.classList.add('focused');
   const closeBtn = document.getElementById('settingsCloseBtn');
   if (closeBtn) closeBtn.classList.toggle('focused', focusedId === 'close');
+  renderSettingsTabs(focusedId === 'tabs');
   if (f) f.scrollIntoView({block: 'nearest'});
 }
 /**
@@ -712,7 +845,8 @@ function settingsMoveFocus(dir) {
   const list = document.getElementById('settingsList');
   // A disabled row that kept the focus leaves the list at the next render
   if (!list || !_settingsRowsCache || _settingsKeepId) {
-    const n = settingsFocusables(_settingsRowsCache || settingsRows()).length;
+    const n =
+        settingsFocusables(_settingsRowsCache || settingsVisibleRows()).length;
     settingsFocusIdx = Math.max(0, Math.min(n - 1, settingsFocusIdx + dir));
     renderSettings();
     return;
@@ -744,10 +878,26 @@ function settingsActivate(r) {
 }
 function handleSettingsKey(e) {
   const k = e.key, kc = e.keyCode;
-  const rows = _settingsRowsCache || settingsRows();
+  const rows = _settingsRowsCache || settingsVisibleRows();
   const foc = settingsFocusables(rows);
   const id = foc[settingsFocusIdx];
   const row = rows.find(r => r.id === id);
+  // CH+ and CH- select a tab from each row. On the tab bar, Left and Right
+  // also select a tab.
+  const chDir = kc === 427 || kc === 33 ? 1 : kc === 428 || kc === 34 ? -1 : 0;
+  if (chDir) {
+    e.preventDefault();
+    if (!e.repeat) settingsStepTab(chDir, id === 'tabs');
+    return;
+  }
+  if (id === 'tabs' &&
+      (k === 'ArrowLeft' || kc === 37 || k === 'ArrowRight' || kc === 39)) {
+    e.preventDefault();
+    // A held key changes 1 tab only, the same as CH+ and CH-
+    if (!e.repeat)
+      settingsStepTab(k === 'ArrowLeft' || kc === 37 ? -1 : 1, true);
+    return;
+  }
   if (k === 'ArrowUp' || kc === 38) {
     e.preventDefault();
     settingsMoveFocus(-1);
@@ -766,6 +916,8 @@ function handleSettingsKey(e) {
     e.preventDefault();
     if (id === 'close')
       closeSettings();
+    else if (id === 'tabs')
+      settingsMoveFocus(1);
     else if (row && !row.disabled)
       settingsActivate(row);
   }
@@ -775,8 +927,9 @@ function openSettings() {
   const ov = document.getElementById('settingsOverlay');
   if (!ov) return;
   settingsOpen = true;
-  settingsFocusIdx = 0;
-  _settingsRowsCache = null;  // the focus starts at the first row
+  // The focus starts at the first row of the last tab (0 is the tab bar)
+  settingsFocusIdx = 1;
+  _settingsRowsCache = null;
   _settingsKeepId = null;
   renderSettings();
   ov.classList.remove('hidden');
