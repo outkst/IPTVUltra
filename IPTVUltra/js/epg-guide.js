@@ -551,7 +551,7 @@ function liveWallTimeAt(t) {
 // But the archive has the first part of that program. Thus, the value is
 // correct only for a program that stopped.
 function archiveProgAt(ch, ms, now) {
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const p = progs.find(x => !x.fromName && x.start <= ms && ms < x.stop);
   if (p) {
     if (p.hasArchive === false && p.stop <= now) return null;
@@ -685,7 +685,7 @@ const EPG_DESC_MAX = 160;
 // Programme blocks (or the placeholder) for one channel over the current window
 function epgProgsHtml(ch) {
   const now = Date.now();
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const parts =
       [`<div class="epg-progs-clip"><div class="epg-progs" style="width:${
           _epgTotalGuideW}px;transform:translateX(${- _epgX}px)">`];
@@ -780,7 +780,10 @@ function buildEPGRow(i) {
     for (const [, el] of epgRenderedRows) el.classList.remove('active');
     row.classList.add('active');
     selectChannel(origIdx);
-    updateEPGInfoPanel(ch);
+    // Show the channel that plays (with "Best version automatically", a
+    // different version), the same channel as the minute tick
+    const cur = channels[currentChannelIndex];
+    updateEPGInfoPanel(cur || ch);
   });
   return row;
 }
@@ -985,7 +988,13 @@ function rebuildEPGSkeleton(winStart, winEnd) {
   timeMarks.innerHTML = tmHtml;
 }
 
-function refreshEPGRows() {
+/**
+ * Builds the guide rows again for currentFilteredChannels.
+ * @param {?Object=} focusCh The channel that had the cursor before the list
+ *     was made again. In a refresh of the same list, the cursor stays on this
+ *     channel when it is still in the list.
+ */
+function refreshEPGRows(focusCh) {
   const scrollOuter = document.getElementById('epgScrollOuter');
   const body = document.getElementById('epgBody');
   if (!body) return;
@@ -996,7 +1005,16 @@ function refreshEPGRows() {
   const listKey = epgListKey();
   const newList = listKey !== _epgListKey;
   _epgListKey = listKey;
-  if (newList) epgFocusedRowIdx = 0;
+  if (newList) {
+    epgFocusedRowIdx = 0;
+  } else if (focusCh) {
+    // The order of some groups changes with time or with the play history
+    // (Recent, event groups, saved searches). Keep the cursor on the channel,
+    // not on the row number. Set it before the rows are built, because
+    // buildEPGRow reads it.
+    const idx = currentFilteredChannels.indexOf(focusCh);
+    if (idx >= 0) epgFocusedRowIdx = idx;
+  }
 
   body.innerHTML = '';
   body.style.height = '';
@@ -1070,6 +1088,9 @@ function renderEPGGuide() {
     return;
   }
 
+  // renderChannelList replaces currentFilteredChannels. Keep the channel that
+  // has the cursor now.
+  const focusCh = currentFilteredChannels[epgFocusedRowIdx] || null;
   renderChannelList();  // always updates currentFilteredChannels (exits early
                         // for Xtream after filtering)
 
@@ -1101,7 +1122,44 @@ function renderEPGGuide() {
                   _epgX - (winStart - prevStart) / 60000 * EPG_PX_PER_MIN)));
     }
   }
-  refreshEPGRows();
+  refreshEPGRows(focusCh);
+}
+
+// The name in the info panel shows in full on a maximum of 2 lines (the user,
+// 2026-11-26). A longer name gets smaller letters, in steps of 5 %, to a
+// minimum of EPG_INFO_NAME_MIN of the letter height of the CSS.
+const EPG_INFO_NAME_MIN = 0.5;
+let _epgInfoNameObserver = null;
+/**
+ * Makes the letters of the panel name smaller until the name fits on 2 lines.
+ * The CSS clamps the name to 2 lines, thus `scrollHeight` is more than
+ * `clientHeight` while a part of the name is hidden. The app calls this
+ * function only when the channel or the width of the panel changes.
+ */
+function fitEpgInfoName() {
+  const el = document.getElementById('epgInfoName');
+  if (!el) return;
+  if (!_epgInfoNameObserver && typeof ResizeObserver !== 'undefined') {
+    // The width changes with the groups column and the text scale
+    let w = 0;
+    _epgInfoNameObserver = new ResizeObserver(entries => {
+      const nw = Math.round(entries[0].contentRect.width);
+      if (nw === w) return;
+      w = nw;
+      // The refit changes the height of the observed column. Do the refit in
+      // the next frame, out of the callback, to prevent the error
+      // "ResizeObserver loop completed with undelivered notifications".
+      requestAnimationFrame(fitEpgInfoName);
+    });
+    _epgInfoNameObserver.observe(el.parentElement);
+  }
+  el.style.fontSize = '';
+  if (!el.clientHeight) return;  // the panel is hidden
+  const base = parseFloat(getComputedStyle(el).fontSize);
+  for (let f = 0.95;
+       f >= EPG_INFO_NAME_MIN - 0.001 && el.scrollHeight > el.clientHeight + 1;
+       f -= 0.05)
+    el.style.fontSize = (base * f).toFixed(1) + 'px';
 }
 
 function updateEPGInfoPanel(ch) {
@@ -1120,6 +1178,7 @@ function updateEPGInfoPanel(ch) {
     logo.style.display = 'none';
 
   name.textContent = ch.name;
+  fitEpgInfoName();
   const groupEl = document.getElementById('epgInfoGroup');
   if (groupEl) groupEl.textContent = ch.group || '';
 
@@ -1132,7 +1191,7 @@ function updateEPGInfoPanel(ch) {
   }
 
   const nowPlayingLabel = document.getElementById('epgInfoNowPlayingLabel');
-  const curr = getCurrentProgramme(ch.tvgId);
+  const curr = getCurrentProgramme(ch.tvgId, ch);
   if (curr) {
     const minsLeft = Math.max(0, Math.ceil((curr.stop - Date.now()) / 60000));
     time.textContent = `${formatClock(curr.start)} – ${
@@ -1153,7 +1212,7 @@ function updateEPGInfoPanel(ch) {
   const nextTimeEl = document.getElementById('epgInfoNextTime');
   const nextTitleEl = document.getElementById('epgInfoNextTitle');
   const nextDescEl = document.getElementById('epgInfoNextDesc');
-  const next = getNextProgramme(ch.tvgId);
+  const next = getNextProgramme(ch.tvgId, ch);
   if (upNextEl && next) {
     nextTimeEl.textContent =
         `${formatClock(next.start)} – ${formatClock(next.stop)}`;
@@ -1332,8 +1391,12 @@ function pumpEpgQueue() {
     _epgPrefetchActive = false;
     // The status line of the playing channel replaces the progress text, also
     // when some favorites have no guide data
-    if (currentChannelIndex >= 0 && channels[currentChannelIndex])
+    // A catch-up keeps its own status line.
+    if (!catchup && currentChannelIndex >= 0 && channels[currentChannelIndex])
       statusArea.innerText = `▶️ ${channels[currentChannelIndex].name}`;
+    // Change the toast only while it shows the progress text of the prefetch.
+    // A different toast (XMLTV download, stream error) stays.
+    if (!epgFavToastShown()) return;
     if (left.length) {
       hideEPGToast(0);
       return;
@@ -1433,7 +1496,10 @@ async function fetchXtreamEpgFor(tvgId) {
 function epgMergeShort(old, progs) {
   if (!old || !old.length) return progs;
   const first = progs[0].start;
-  const from = Date.now() - epgPastHours() * 3600000;
+  // The lower limit is the start of the guide window (the full hour, as in
+  // renderEPGGuide). Thus, the merge keeps each program that the window shows.
+  const from =
+      Math.floor((Date.now() - epgPastHours() * 3600000) / 3600000) * 3600000;
   const out = [];
   for (const p of old) {
     if (p.start >= first) break;
@@ -1574,10 +1640,22 @@ function prefetchFavoritesEpg() {
   _epgPrefetchActive = true;
   _epgFavRescans = 0;
   _epgFavPending = ids;
-  showEPGToast(
-      `Loading guide for ${ids.length.toLocaleString()} favorites …`,
-      'loading');
+  _epgFavToastText =
+      `Loading guide for ${ids.length.toLocaleString()} favorites …`;
+  showEPGToast(_epgFavToastText, 'loading');
   epgFeedFavorites();
+}
+// The progress text of the favorites prefetch, '' when there is none
+let _epgFavToastText = '';
+// Gives true if the toast on the screen is the progress toast of the prefetch
+function epgFavToastShown() {
+  const toast = document.getElementById('epgToast');
+  const msgEl = document.getElementById('epgToastMsg');
+  const own = !!_epgFavToastText && !!toast && !!msgEl &&
+      toast.classList.contains('epg-toast--visible') &&
+      msgEl.textContent === _epgFavToastText;
+  _epgFavToastText = '';
+  return own;
 }
 
 // ----- XMLTV for an Xtream playlist -----
@@ -2104,7 +2182,7 @@ function epgTickRowBlocks(el, ch, now) {
     if (stop > now) continue;
     if (!cl.contains('past')) {
       // Find the program for its hasArchive value.
-      if (!progs) progs = (ch && epgProgsOf(ch.tvgId)) || [];
+      if (!progs) progs = (ch && epgProgsOf(ch.tvgId, ch)) || [];
       const j = _epgBinarySearch(progs, start);
       const p = j >= 0 && progs[j].start === start ? progs[j] : {start, stop};
       cl.add('past');
@@ -2166,7 +2244,8 @@ function epgMinuteTick() {
       const ch = currentFilteredChannels[idx];
       const span = el.querySelector('.channel-epg');
       if (!ch || !span) continue;
-      const p = getCurrentProgramme(ch.tvgId);
+      // The same call as renderChannelList: the event of this channel
+      const p = getCurrentProgramme(ch.tvgId, ch);
       span.textContent = p ?
           (p.title.length > 36 ? p.title.substring(0, 34) + '…' : p.title) :
           '';

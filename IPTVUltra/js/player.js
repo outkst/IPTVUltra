@@ -309,8 +309,8 @@ function updateLiveOsd() {
   if (sc) {
     // Channel surfing: the banner describes the previewed channel, not the one
     // playing
-    const now = getCurrentProgramme(sc.tvgId),
-          next = getNextProgramme(sc.tvgId);
+    const now = getCurrentProgramme(sc.tvgId, sc),
+          next = getNextProgramme(sc.tvgId, sc);
     document.getElementById('vodOsdTitle').textContent =
         `${chDisplayNum(sc, getChannelIndex(sc))}  ${sc.name}`;
     document.getElementById('vodOsdSub').textContent = [
@@ -340,7 +340,7 @@ function updateLiveOsd() {
       _stepWall !== null                ? _stepWall :
       liveEngineActive() ? liveWallTimeAt(videoPlayer.currentTime || 0) :
                            nowMs;
-  const progs = epgProgsOf(ch.tvgId) || [];
+  const progs = epgProgsOf(ch.tvgId, ch) || [];
   const pi = _epgBinarySearch(progs, posMs);
   const now = pi >= 0 && progs[pi].stop > posMs ? progs[pi] : null;
   const next = progs[pi + 1] || null;
@@ -382,7 +382,10 @@ function showVodOsd() {
   osd.classList.add('visible');
   if (vodPlay.osdTimer) clearTimeout(vodPlay.osdTimer);
   vodPlay.osdTimer = setTimeout(() => {
-    if (videoPlayer.paused && !surf.active) return;  // keep it up while paused
+    vodPlay.osdTimer = null;
+    // Keep it up while paused, but not while a new channel loads
+    if (videoPlayer.paused && !surf.active && !player.zapOsd) return;
+    player.zapOsd = false;
     osd.classList.remove('visible');
     surfCancel();  // a preview that was not tuned is dropped with the banner
     player.focus = 'bar';  // next Up always starts from the bar
@@ -392,6 +395,7 @@ function showVodOsd() {
 function hideVodOsd() {
   const osd = document.getElementById('vodOsd');
   osd.classList.remove('visible');
+  player.zapOsd = false;
   surfCancel();
   if (vodPlay.osdTimer) {
     clearTimeout(vodPlay.osdTimer);
@@ -401,6 +405,7 @@ function hideVodOsd() {
   updatePlayerFocus();
 }
 function toggleVodPause() {
+  player.zapOsd = false;
   if (videoPlayer.paused)
     videoPlayer.play().catch(() => {});
   else
@@ -597,8 +602,12 @@ function handleVodPlayerKey(e, up, down, left, right, enter) {
       if (swapToPreviousChannel()) showVodOsd();
       return;
     }
-    // Channel surfing: Down on the bar starts it, then Up/Down move the preview
-    if ((up || down) && (surf.active || (down && player.focus === 'bar'))) {
+    // Channel surfing: Down on the bar starts it, then Up/Down move the
+    // preview. Do not start a surf during a Left or Right hold, or while
+    // Left or Right is down before the hold starts (_holdKeyDir).
+    if ((up || down) &&
+        (surf.active ||
+         (down && player.focus === 'bar' && !_isHolding() && !_holdKeyDir))) {
       e.preventDefault();
       surfStep(down ? 1 : -1);
       return;
@@ -1590,9 +1599,16 @@ function umsTechUpdated(u) {
   } else if (u.kind === 'live' && liveUms === u) {
     noteCurrentStreamTech();
     if (livePlayer.active) {
+      // The media service sends many messages. Show the banner again only for
+      // a new string while the banner shows, and not during a hold (the hold
+      // keeps the banner with no timer). The surf preview has its own line.
+      const changed = s !== u.lastTech;
+      u.lastTech = s;
       const el = document.getElementById('vodOsdTech');
-      if (el) el.textContent = s;
-      if (s) showVodOsd();
+      if (el && !surf.active) el.textContent = s;
+      if (s && changed && !_isHolding() && !surf.active &&
+          document.getElementById('vodOsd').classList.contains('visible'))
+        showVodOsd();
     } else if (s)
       showFeedStats(s);
   }
@@ -1929,7 +1945,9 @@ function startNativeRate(dir) {
     }
     const dur = (isFinite(videoPlayer.duration) && videoPlayer.duration) ||
         vodPlay.dur || 0;
-    if ((dir === 'right' && dur && t >= dur - 1) ||
+    // Stop before the end: 1 tick at 32x is 3.2 s of video. If the file ends,
+    // the play() of _stopHold starts it again from 0.
+    if ((dir === 'right' && dur && t >= dur - 1 - Math.abs(rate) * 0.1) ||
         (dir === 'left' && t <= 0.5))
       _stopHold();
   }, 100);

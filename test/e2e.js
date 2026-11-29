@@ -294,6 +294,30 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
         ch.name = was;
         return name === 'US: A LONG CHANNEL NAME WITH 40 CHARACTERS';
       }));
+  // The video area is 16:9, and the info panel gets the remaining width. A
+  // long name gets smaller letters and shows in full on 2 lines.
+  const info = await page.evaluate(() => {
+    const ch = channels[0];
+    const was = ch.name;
+    const el = document.getElementById('epgInfoName');
+    const v = document.querySelector('.epg-video-wrap').getBoundingClientRect();
+    const out = {ratio: Math.round(v.width / v.height * 100)};
+    ch.name = 'US: A SHORT NAME';
+    updateEPGInfoPanel(ch);
+    out.short = el.style.fontSize;
+    ch.name = 'US: A VERY LONG CHANNEL NAME '.repeat(4);
+    updateEPGInfoPanel(ch);
+    out.long = el.style.fontSize;
+    out.fits = el.scrollHeight <= el.clientHeight + 1;
+    ch.name = was;
+    updateEPGInfoPanel(
+        currentChannelIndex >= 0 ? channels[currentChannelIndex] : ch);
+    return out;
+  });
+  check(
+      'guide video area is 16:9; a long panel name gets smaller letters and fits',
+      info.ratio === 178 && info.short === '' && info.long !== '' && info.fits,
+      JSON.stringify(info));
   check(
       'guide name column: EPG_CH_W wide (375 px at 137%), Prev to its right',
       chCol.w === 375 && chCol.label === 375 && chCol.corner === 375 &&
@@ -6249,6 +6273,49 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       okHold.first === 2 && okHold.second === 5 && okHold.third === 2 &&
           okHold.toggles === 0 && okHold.prev,
       JSON.stringify(okHold));
+  // After a channel change in the live player, the banner goes after 3 s,
+  // also while the new stream loads (paused video). A pause that you start
+  // keeps the banner.
+  const zapOsd = await page.evaluate(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const osd = document.getElementById('vodOsd');
+    const shown = () => osd.classList.contains('visible');
+    const out = {};
+    selectChannel(2);
+    selectChannel(5);
+    enterLivePlayer();
+    // A hold of OK, then the new channel loads with a paused video
+    _enterDown = true;
+    enterLongPress();
+    videoPlayer.pause();
+    out.okAt0 = shown();
+    await sleep(3300);
+    out.okAt3 = shown();
+    // Red, then CH+
+    swapToPreviousChannel() && showVodOsd();
+    videoPlayer.pause();
+    await sleep(3300);
+    out.red = shown();
+    zapChannel(1);
+    videoPlayer.pause();
+    await sleep(3300);
+    out.ch = shown();
+    // A pause that you start keeps the banner
+    videoPlayer.play().catch(() => {});
+    toggleLivePause();
+    await sleep(3300);
+    out.paused = shown();
+    toggleLivePause();
+    _enterDown = false;
+    exitLivePlayer();
+    window.__vsRestore();
+    return out;
+  });
+  check(
+      'after a channel change the live banner goes in 3 s; a pause keeps it',
+      zapOsd.okAt0 && !zapOsd.okAt3 && !zapOsd.red && !zapOsd.ch &&
+          zapOsd.paused,
+      JSON.stringify(zapOsd));
 
   check(
       'no uncaught page errors', errors.length === 0,

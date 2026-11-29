@@ -117,7 +117,7 @@ function ssMatch(re, hours) {
     const ch = channels[i];
     if (_hiddenGroups.size && _hiddenGroups.has(ch.group)) continue;
     let rank = -1, key = 0;
-    const progs = ch.tvgId ? epgProgsOf(ch.tvgId) : null;
+    const progs = ch.tvgId ? epgProgsOf(ch.tvgId, ch) : null;
     if (progs && progs.length) {
       let j = _epgBinarySearch(progs, now);
       if (j < 0) j = 0;

@@ -50,6 +50,7 @@ function addPlaylist(url, name, epgUrl) {
   setTimeout(() => updateStartStatus('Ready', false, false, false, 0), 2000);
   newM3uUrl.value = '';
   newM3uName.value = '';
+  newEpgUrl.value = '';
   updateFocusableElements();
   focusElement(0);
 }

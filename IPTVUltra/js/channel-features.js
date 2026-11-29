@@ -301,8 +301,11 @@ function parseEventName(ch) {
 // Parsed once per channel object (names do not change; a playlist refresh
 // brings new objects)
 const _evCache = new WeakMap();
-let _eventProgs = new Map();  // tvgId -> [programme] built from event names,
-                              // the guide's fallback
+// The programs from the event names, the fallback when there is no EPG. Event
+// channels can share 1 EPG id. Thus, the primary key is the channel.
+let _eventProgs = new WeakMap();  // channel -> [programme]
+let _eventProgsById = new Map();  // tvgId -> [programme] of the first event,
+                                  // for a call with no channel
 function eventOf(ch) {
   let ev = _evCache.get(ch);
   if (ev === undefined) {
@@ -360,7 +363,8 @@ function untimedEventOf(ch) {
   return (ch && _untimedEvents.get(ch)) || null;
 }
 function buildEventProgs() {
-  _eventProgs = new Map();
+  _eventProgs = new WeakMap();
+  _eventProgsById = new Map();
   _untimedEvents = new WeakMap();
   for (const ch of channels) {
     const ev = eventOf(ch);
@@ -373,19 +377,29 @@ function buildEventProgs() {
       }
       if (u) _untimedEvents.set(ch, u);
     }
-    if (ev && ch.tvgId && !_eventProgs.has(ch.tvgId))
-      _eventProgs.set(ch.tvgId, [{
-                        start: ev.start,
-                        stop: ev.stop,
-                        title: ev.title,
-                        desc: ev.desc,
-                        fromName: true
-                      }]);
+    if (ev && ch.tvgId) {
+      const progs = [{
+        start: ev.start,
+        stop: ev.stop,
+        title: ev.title,
+        desc: ev.desc,
+        fromName: true
+      }];
+      _eventProgs.set(ch, progs);
+      if (!_eventProgsById.has(ch.tvgId)) _eventProgsById.set(ch.tvgId, progs);
+    }
   }
 }
-// Programmes for a channel: its EPG when there is any, else the event read from
-// its name
-function epgProgsOf(tvgId) {
+/**
+ * Programmes for a channel: its EPG when there is any, else the event read
+ * from its name.
+ * @param {string|undefined} tvgId The EPG id.
+ * @param {?Object=} ch The channel. With the channel, the fallback is the
+ *     event of this channel. With no channel, it is the first event with the
+ *     id.
+ * @return {?Array<!Object>}
+ */
+function epgProgsOf(tvgId, ch) {
   const id = resolveEpgId(tvgId);
   const p = id ? epgData.get(id) : null;
   const x = xmltvProgsOf(tvgId);
@@ -394,7 +408,8 @@ function epgProgsOf(tvgId) {
   if (x && (xmltvCurrent(x) || !(p && p.length)))
     return p && p.length ? xmltvWithPast(tvgId, x, p) : x;
   if (p && p.length) return p;
-  return (tvgId && _eventProgs.get(tvgId)) || null;
+  if (ch) return _eventProgs.get(ch) || null;
+  return (tvgId && _eventProgsById.get(tvgId)) || null;
 }
 // True while an XMLTV list has a program that did not stop
 function xmltvCurrent(x) {
@@ -551,7 +566,7 @@ function surfStep(dir) {
   }
   surf.idx = (surf.idx + dir + list.length) % list.length;
   const ch = list[surf.idx];
-  if (ch && ch.tvgId && !getCurrentProgramme(ch.tvgId))
+  if (ch && ch.tvgId && !getCurrentProgramme(ch.tvgId, ch))
     queueEpgFetch([ch.tvgId], true);
   player.focus = 'bar';
   showVodOsd();
@@ -596,6 +611,30 @@ function normChannelName(name) {
       .replace(_RE_NAME_TAGS, ' ')
       .replace(_RE_NON_ALNUM, '');
 }
+/**
+ * Tells if a channel is an event channel (a group with PPV or EVENT in the
+ * name, or a name with an event time).
+ * @param {!Object} ch The channel.
+ * @return {boolean}
+ */
+function altIsEvent(ch) {
+  return _RE_UT_GROUP.test(ch.group || '') || !!eventOf(ch);
+}
+/**
+ * The name key for the versions of a channel. For an event channel, the key
+ * keeps the text in brackets (the event date, a label such as "Prelims", the
+ * event number), because 2 events can have the same title.
+ * @param {!Object} ch The channel.
+ * @return {string}
+ */
+function altNameKey(ch) {
+  if (!altIsEvent(ch)) return normChannelName(ch.name);
+  const k = String(ch.name || '')
+                .toLowerCase()
+                .replace(_RE_NAME_TAGS, ' ')
+                .replace(_RE_NON_ALNUM, '');
+  return k ? 'ev:' + k : '';
+}
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
 let _altIndex = null;  // { byId, byName }: lower-case tvg-id / normalised name
@@ -617,12 +656,16 @@ function alternateSources(idx) {
       };
       for (let i = 0; i < channels.length; i++) {
         const c = channels[i];
-        add(byId, (c.tvgId || '').toLowerCase(), i);
-        add(byName, normChannelName(c.name), i);
+        if (!altIsEvent(c)) add(byId, (c.tvgId || '').toLowerCase(), i);
+        add(byName, altNameKey(c), i);
       }
       _altIndex = {byId, byName};
     }
-    const id = (ch.tvgId || '').toLowerCase(), nm = normChannelName(ch.name);
+    // Event channels can share 1 EPG id, but each one is a different event.
+    // Thus, find the versions of an event channel by the name only, with the
+    // text in brackets (altNameKey).
+    const id = altIsEvent(ch) ? '' : (ch.tvgId || '').toLowerCase();
+    const nm = altNameKey(ch);
     const set = new Set([].concat(
         (id && _altIndex.byId.get(id)) || [],
         (nm && _altIndex.byName.get(nm)) || []));
@@ -1189,8 +1232,9 @@ function applyEpgNameFallback(nameMap) {
   return n;
 }
 
-function getCurrentProgramme(tvgId) {
-  const progs = epgProgsOf(tvgId);
+// With the channel (ch), the fallback is the event of that channel
+function getCurrentProgramme(tvgId, ch) {
+  const progs = epgProgsOf(tvgId, ch);
   if (!progs || !progs.length) return null;
   const now = Date.now();
   const idx = _epgBinarySearch(progs, now);
@@ -1199,8 +1243,8 @@ function getCurrentProgramme(tvgId) {
   return p.stop > now ? p : null;
 }
 
-function getNextProgramme(tvgId) {
-  const progs = epgProgsOf(tvgId);
+function getNextProgramme(tvgId, ch) {
+  const progs = epgProgsOf(tvgId, ch);
   if (!progs || !progs.length) return null;
   const now = Date.now();
   const idx = _epgBinarySearch(progs, now);
@@ -1250,12 +1294,18 @@ async function loadEPG(url) {
   try {
     const response = await fetch(url, {signal: ctl.signal});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const reader = response.body.getReader();
+    // xmltvTextReader unpacks a .gz file that has no Content-Encoding, and it
+    // gives text. Then bytesRead counts the characters of the unpacked text.
+    // A browser with no TextDecoderStream reads the bytes as before.
+    const textReader = typeof TextDecoderStream !== 'undefined' ?
+        await xmltvTextReader(response.body) :
+        null;
+    const reader = textReader || response.body.getReader();
 
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
-      bytesRead += value.byteLength;
+      bytesRead += textReader ? value.length : value.byteLength;
       if (bytesRead > EPG_M3U_MAX_BYTES) {
         cut = `${Math.round(EPG_M3U_MAX_BYTES / 1048576)} MB limit`;
         reader.cancel();
@@ -1268,7 +1318,7 @@ async function loadEPG(url) {
         buffer = buffer.slice(cursor);
         cursor = 0;
       }
-      buffer += decoder.decode(value, {stream: true});
+      buffer += textReader ? value : decoder.decode(value, {stream: true});
 
       // Extract complete <channel> elements (always before <programme> in
       // XMLTV)
@@ -1410,6 +1460,10 @@ async function loadEPG(url) {
           newData.delete(cid);
       }
     }
+    // A server can send HTTP 200 with an HTML page or an empty page. A refresh
+    // must not remove the guide data. Thus, use the failure path of a refresh.
+    if (_epgLoadedAt && !newData.size)
+      throw new Error('the file has no programs');
     epgData = newData;
     epgIdMap = newIdMap;
     _epgLoadedAt = Date.now();
@@ -1437,6 +1491,16 @@ async function loadEPG(url) {
   } catch (err) {
     // goToHomeScreen aborts the download: that is not an error
     if (ctl.signal.aborted) return;
+    if (_epgLoadedAt) {
+      // A periodic refresh failed. The old data stays. Do the next try after
+      // 30 min, not at each minute tick, and show no error toast.
+      _epgLoadedAt = Date.now() - EPG_M3U_REFRESH_MS + 30 * 60000;
+      diagLog(`XMLTV (M3U): the refresh failed: ${err.message}`);
+      hideEPGToast();
+      if (currentChannelIndex >= 0 && channels[currentChannelIndex])
+        statusArea.innerText = `▶️ ${channels[currentChannelIndex].name}`;
+      return;
+    }
     statusArea.innerText = `⚠️ EPG failed: ${err.message}`;
     showEPGToast(err.message, 'error');
     hideEPGToast(7000);
@@ -1462,8 +1526,8 @@ function updateNowNext() {
     return;
   }
   const ch = channels[currentChannelIndex];
-  const nowProg = getCurrentProgramme(ch.tvgId);
-  const nextProg = getNextProgramme(ch.tvgId);
+  const nowProg = getCurrentProgramme(ch.tvgId, ch);
+  const nextProg = getNextProgramme(ch.tvgId, ch);
   if (!nowProg && !nextProg) {
     panel.style.display = 'none';
     return;

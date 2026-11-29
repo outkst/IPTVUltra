@@ -118,6 +118,8 @@ if (vodPlayerEl) {
       showVodOsd();
       return;
     }
+    // The Up Next card: the episode ended, and play() starts it again from 0
+    if (vodNextVisible()) return;
     if (vodPlay.active)
       toggleVodPause();
     else
@@ -129,6 +131,9 @@ if (vodPlayerEl) {
     barEl.addEventListener('click', e => {
       e.stopPropagation();
       if (!vodPlay.active) return;
+      // The Up Next card: the episode ended. Do not start it again behind the
+      // card.
+      if (vodNextVisible()) return;
       const r = barEl.getBoundingClientRect();
       const f =
           Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
@@ -172,6 +177,13 @@ videoPlayer.addEventListener('playing', function() {
     document.getElementById('vodLoading').classList.add('hidden');
     document.getElementById('vodPaused').classList.add('hidden');
   }
+  // The OSD timer keeps the OSD while the video is paused, also while a new
+  // source loads. When the video plays and the OSD has no timer, start the
+  // timer again. A hold and a push of OK keep the OSD with no timer. Thus, do
+  // not start the timer during a hold or a push of OK.
+  if (playerActive() && !vodPlay.osdTimer && !_isHolding() && !_enterOsdHeld &&
+      document.getElementById('vodOsd').classList.contains('visible'))
+    showVodOsd();
 });
 videoPlayer.addEventListener('pause', function() {
   if (playerActive() && !vodPlay.ended && !videoPlayer.ended) {
@@ -458,6 +470,9 @@ document.addEventListener('keydown', (e) => {
   if (!_inPlayerMode()) return;
   if (playerActive() && (vodNextVisible() || vodTracksOpen()))
     return;  // Left/Right belong to the card / menu
+  // During a surf, the banner shows a different channel: do not move the
+  // channel that plays
+  if (livePlayer.active && surf.active) return;
   if (playerActive() && player.focus === 'buttons' &&
       document.getElementById('vodOsd').classList.contains('visible'))
     return;  // moving between buttons
@@ -473,7 +488,9 @@ document.addEventListener('keydown', (e) => {
   const capturedDir = _holdKeyDir, pressAt = _holdKeyStart;
   setTimeout(() => {
     // Only the same press: not the second tap of a quick double tap
-    if (_holdKeyDir === capturedDir && _holdKeyStart === pressAt)
+    // Not during a surf: the banner shows a different channel
+    if (_holdKeyDir === capturedDir && _holdKeyStart === pressAt &&
+        !(livePlayer.active && surf.active))
       _startHold(capturedDir);
   }, HOLD_THRESHOLD_MS);
 }, true);
@@ -487,6 +504,10 @@ document.addEventListener('keyup', (e) => {
     return;
   }
   if (playerActive() && (vodNextVisible() || vodTracksOpen())) {
+    _holdKeyDir = null;
+    return;
+  }
+  if (livePlayer.active && surf.active && !_isHolding()) {
     _holdKeyDir = null;
     return;
   }
@@ -559,11 +580,20 @@ document.addEventListener('keydown', (e) => {
   // stream, and the provider counts the previous one for approximately 15 s
   if (e.repeat) return;
   if (kc === 415) {
+    // The Up Next card: the episode ended, and play() starts it again from 0.
+    // Thus, Play starts the next episode.
+    if (playerActive() && vodNextVisible()) {
+      playNextEpisode();
+      return;
+    }
     videoPlayer.play().catch(() => {});
     showPlayerControls();
     if (playerActive())
       document.getElementById('vodPaused').classList.add('hidden');
   } else if (kc === 19) {
+    // The Up Next card: the episode ended, and the pause icon must not show
+    if (playerActive() && vodNextVisible()) return;
+    player.zapOsd = false;
     videoPlayer.pause();
     showPlayerControls();
     if (playerActive())

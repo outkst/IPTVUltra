@@ -522,7 +522,7 @@ function searchChannels(query) {
       score = Math.min(80, (matched / terms.length) * 60);
     }
     if (score < 85) {
-      const p = getCurrentProgramme(ch.tvgId);
+      const p = getCurrentProgramme(ch.tvgId, ch);
       if (p) {
         const tl = p.title.toLowerCase();
         let m = 0;
@@ -588,17 +588,28 @@ function renderChannelList() {
     filtered =
         arrangeEventGroup(channels.filter(ch => ch.group === currentGroup));
   }
+  // The focused channel before the list changes
+  const focusCh = currentFilteredChannels[stdFocusIdx];
   currentFilteredChannels = filtered;
   ssUpdateMark();
   // A different group or search starts at the top, the same as the guide. A
   // render of the same list keeps the cursor and the scroll position.
   const listKey = epgListKey();
   const newList = listKey !== _stdListKey;
+  let focusMoved = false;
   if (currentPlaylistType !== 'xtream') {
     _stdListKey = listKey;
     if (newList) {
       stdFocusIdx = 0;
       channelListDiv.scrollTop = 0;
+    } else if (focusCh) {
+      // The sequence of some groups changes (saved searches, events, Recent).
+      // Keep the cursor on the same channel, not on the same row number.
+      const idx = filtered.indexOf(focusCh);
+      if (idx >= 0 && idx !== stdFocusIdx) {
+        stdFocusIdx = idx;
+        focusMoved = true;
+      }
     }
   }
   if (stdFocusIdx >= filtered.length)
@@ -625,10 +636,15 @@ function renderChannelList() {
   // Row height depends on whether EPG data is available
   const ITEM_H = epgData.size > 0 ? CH_ITEM_H_EPG : CH_ITEM_H;
   const ITEM_INNER = ITEM_H - 2;
+  const prevItemH = _stdItemH;
   _stdItemH = ITEM_H;
 
-  // Setup virtual container (preserve scroll position across re-renders)
-  const savedScrollTop = channelListDiv.scrollTop;
+  // Setup virtual container (preserve scroll position across re-renders).
+  // When the row height changes (the first EPG load), scale the position, so
+  // that the same rows stay visible.
+  let savedScrollTop = channelListDiv.scrollTop;
+  if (prevItemH > 0 && prevItemH !== ITEM_H)
+    savedScrollTop = Math.round(savedScrollTop * ITEM_H / prevItemH);
   channelListDiv.innerHTML = '';
   channelListDiv.style.position = 'relative';
   const virtualContainer = document.createElement('div');
@@ -678,7 +694,7 @@ function renderChannelList() {
         logoHtml = `<div class="logo-placeholder">📺</div>`;
       }
       // EPG "now playing" line
-      const nowProg = getCurrentProgramme(ch.tvgId);
+      const nowProg = getCurrentProgramme(ch.tvgId, ch);
       const epgLine = nowProg ?
           `<span class="channel-epg">${
               escapeHtml(
@@ -729,4 +745,6 @@ function renderChannelList() {
   _stdRenderVisible = renderVisible;
   channelListDiv.scrollTop = savedScrollTop;
   renderVisible();
+  // Show the row of the focused channel if it moved
+  if (focusMoved) updateStdChannelFocus();
 }

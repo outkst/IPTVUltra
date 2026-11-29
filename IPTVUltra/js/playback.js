@@ -191,6 +191,7 @@ function exitLivePlayer() {
   }
 }
 function toggleLivePause() {
+  player.zapOsd = false;
   if (videoPlayer.paused)
     videoPlayer.play().catch(() => {});
   else
@@ -243,6 +244,7 @@ function keepPreviousChannel(prevLast) {
 }
 function selectChannel(index) {
   if (!channels[index]) return;
+  if (livePlayer.active) player.zapOsd = true;
   // A selection of a channel plays its best measured version (Settings, "Best
   // version automatically"). A retry of the selection (`_bestFrom`) gets the
   // best version again, or the selected channel if that version failed.
@@ -803,7 +805,7 @@ function goToHomeScreen() {
   mainApp.style.display = 'none';
   showLoading(false);
   renderSavedPlaylists();
-  setLoadSelectedButtonEnabled(true);
+  setLoadSelectedButtonEnabled(selectedPlaylistId !== null);
   updateStartStatus('Ready', false, false, false, 0);
   setTimeout(() => {
     updateFocusableElements();

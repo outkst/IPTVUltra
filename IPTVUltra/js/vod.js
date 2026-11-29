@@ -142,6 +142,7 @@ function openVodSort() {
   const ov = document.getElementById('vodSortOverlay');
   if (!ov) return;
   vodSortOpen = true;
+  vodLeaveSearchZone();
   const genres = vodGenreOptions(vodNav.baseItems);
   _vodSortRows =
       VOD_SORTS.map(s => ({kind: 'sort', v: s.v, label: s.label}))
@@ -659,6 +660,7 @@ function resetVodState(showSwitch) {
   vodRecent = null;
   seriesRecent = null;
   _vodAllLoading = {};
+  _vodHomeWait = null;
   vodInfoCache.clear();
   seriesInfoCache.clear();
   vodNav.screen = 'home';
@@ -938,6 +940,13 @@ function focusVodSearch() {
   const si = document.getElementById('vodSearchInput');
   si.focus();
 }
+// An overlay takes the focus from the search box. Move the VOD zone to the
+// content, so that the grid or the home rows show the focus mark again.
+function vodLeaveSearchZone() {
+  if (vodMode === 'live' || vodNav.zone !== 'search') return;
+  vodNav.zone = 'content';
+  refreshVodFocus();
+}
 
 // ── home rows ────────────────────────────────────────────────
 function vodHomeRows() {
@@ -976,6 +985,8 @@ function vodHomeRows() {
     });
   return rows;
 }
+// The catalog load that has a continuation to render Home again.
+let _vodHomeWait = null;
 function renderVodHome() {
   const home = document.getElementById('vodHome');
   document.getElementById('vodGrid').style.display = 'none';
@@ -989,11 +1000,17 @@ function renderVodHome() {
       vodMode === 'movies' ? '🎬 Movies' : '📺 Series',
       `${visibleAll ? visibleAll.length.toLocaleString() + ' titles · ' : ''}${
           cats.length} categories`);
+  // Keep the focus on the same row when a row becomes focusable or not
+  // focusable (for example, Recently Added after the catalog load).
+  const prevKey = (vodHomeFocusRows()[vodNav.homeRow] || {}).key;
   const rows = vodHomeRows();
   vodNav.homeRows = rows;
   home.innerHTML = '';
   const focusRows = rows.filter(r => r.items.length);
-  if (vodNav.homeRow >= focusRows.length)
+  const keyRow = prevKey ? focusRows.findIndex(r => r.key === prevKey) : -1;
+  if (keyRow >= 0)
+    vodNav.homeRow = keyRow;
+  else if (vodNav.homeRow >= focusRows.length)
     vodNav.homeRow = Math.max(0, focusRows.length - 1);
   rows.forEach(r => {
     const sec = el('div', 'vod-row');
@@ -1010,9 +1027,13 @@ function renderVodHome() {
     sec.appendChild(strip);
     home.appendChild(sec);
   });
-  if (!all && !_vodAllLoading[vodMode]) {
+  // Attach 1 continuation to each load, also to a load that a different
+  // screen started. loadVodAll gives back the promise of a load that runs.
+  const allLoad = all ? null : loadVodAll(vodMode);
+  if (allLoad && allLoad !== _vodHomeWait) {
     const mode = vodMode;
-    loadVodAll(mode)
+    _vodHomeWait = allLoad;
+    allLoad
         .then(() => {
           if (vodMode === mode && vodNav.screen === 'home') renderVodHome();
         })
@@ -1021,6 +1042,10 @@ function renderVodHome() {
             const r = home.querySelector('.vod-strip-empty');
             if (r) r.textContent = 'Recently Added unavailable';
           }
+        })
+        .finally(() => {
+          // Release the promise, because it keeps the full catalog.
+          if (_vodHomeWait === allLoad) _vodHomeWait = null;
         });
   }
   updateVodHomeFocus();
@@ -1332,6 +1357,7 @@ async function openVodItem(item) {
   vodNav.detail = {item, info: null, loading: true, error: null};
   vodNav.detailZone = 'buttons';
   vodNav.detailBtn = 0;
+  vodNav.detailBtnId = '';
   vodNav.season = 0;
   vodNav.epIdx = 0;
   renderVodDetails();
@@ -1560,6 +1586,7 @@ function vodDetailButtons() {
 function vodKeepDetailBtn(id) {
   const btns = vodDetailButtons();
   const i = btns.findIndex(b => b.id === id);
+  vodNav.detailBtnId = id;
   if (i >= 0)
     vodNav.detailBtn = i;
   else if (vodNav.detailBtn >= btns.length)
@@ -1628,6 +1655,15 @@ function renderVodDetails() {
           .join(' · ') :
       '';
   const btns = vodDetailButtons();
+  // A change of the progress (Red on an episode, or the return from the
+  // player) can add or remove a button before the focused button. Thus, find
+  // the focused button again by its ID.
+  const keepI = btns.findIndex(b => b.id === vodNav.detailBtnId);
+  if (keepI >= 0)
+    vodNav.detailBtn = keepI;
+  else if (vodNav.detailBtn >= btns.length)
+    vodNav.detailBtn = 0;
+  vodNav.detailBtnId = btns[vodNav.detailBtn] ? btns[vodNav.detailBtn].id : '';
   let html =
       `<div class="vod-backdrop"${
           backdrop ?
@@ -1726,6 +1762,7 @@ function renderVodDetails() {
         vodNav.detailZone = 'buttons';
         vodNav.detailBtn = +b.dataset.i;
         const btn = vodDetailButtons()[vodNav.detailBtn];
+        vodNav.detailBtnId = btn ? btn.id : '';
         if (btn && !btn.disabled) btn.act();
       }));
   box.querySelectorAll('.vod-season')
@@ -1812,11 +1849,12 @@ function handleVodDetailsKey(e, up, down, left, right, enter) {
   e.preventDefault();
   const season0 = vodNav.season;
   if (z === 'buttons') {
-    if (left)
-      vodNav.detailBtn = Math.max(0, vodNav.detailBtn - 1);
-    else if (right)
-      vodNav.detailBtn = Math.min(btns.length - 1, vodNav.detailBtn + 1);
-    else if (down) {
+    if (left || right) {
+      vodNav.detailBtn = left ? Math.max(0, vodNav.detailBtn - 1) :
+                                Math.min(btns.length - 1, vodNav.detailBtn + 1);
+      const fb = btns[vodNav.detailBtn];
+      vodNav.detailBtnId = fb ? fb.id : '';
+    } else if (down) {
       if (hasSeasons)
         vodNav.detailZone = 'seasons';
       else if (hasEps)
