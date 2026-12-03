@@ -39,7 +39,8 @@ const liveEngine = {
   videoTrackId: 0,
   lastReply: '',
   manifestFails: 0,
-  engineWait: ''  // the URL that waits for the load of hls.js
+  engineWait: '',  // the URL that waits for the load of hls.js
+  mpegts: null     // mpegts.js player on a raw MPEG-TS stream
 };
 const _hlsBroken = new Set();
 // Measured on the C4 (2026-10-06): a SourceBuffer refuses appends ("full,
@@ -136,9 +137,10 @@ function preloadEngineScript() {
   const engine = liveMseEngine();
   if (engine === 'hls') loadHlsScript();
   if (engine === 'shaka') loadShakaScript();
+  if (settings.liveEngine === 'mpegts') loadMpegtsScript();
 }
 function liveEngineActive() {
-  return !!(liveEngine.hls || liveEngine.shaka);
+  return !!(liveEngine.hls || liveEngine.shaka || liveEngine.mpegts);
 }
 /**
  * Gives the name of the engine that plays the live channel.
@@ -147,6 +149,7 @@ function liveEngineActive() {
 function liveEngineName() {
   return liveEngine.shaka ? 'Shaka Player' :
       liveEngine.hls      ? 'hls.js' :
+      liveEngine.mpegts   ? 'mpegts.js' :
                             'native';
 }
 /**
@@ -165,7 +168,11 @@ function shakaAvailable() {
  * @return {string} 'shaka', 'hls', or '' when the native pipeline plays.
  */
 function liveMseEngine() {
-  if (settings.liveEngine === 'shaka' && shakaAvailable()) return 'shaka';
+  // With the mpegts.js setting, HLS channels that are not Xtream live channels
+  // (M3U playlists) still play through Shaka Player
+  if ((settings.liveEngine === 'shaka' || settings.liveEngine === 'mpegts') &&
+      shakaAvailable())
+    return 'shaka';
   return hlsAvailable() ? 'hls' : '';
 }
 // The native pipeline plays HLS with the GStreamer element hlsdemux2. On
@@ -183,6 +190,260 @@ const XTREAM_LIVE_HLS = /(\/live\/[^/?#]+\/[^/?#]+\/\d+)\.m3u8$/;
  */
 function nativeLiveUrl(url) {
   return _hlsBroken.has(url) ? url.replace(XTREAM_LIVE_HLS, '$1.ts') : url;
+}
+
+// ----- mpegts.js: raw MPEG-TS streams through Media Source Extensions -----
+// On webOS 11.2 the native pipeline opens extra probe connections to a live
+// MPEG-TS URL while its main request is still streaming. An Xtream account that
+// allows only 1 connection drops the main request, and the native player ends
+// after 1 to 2 seconds. Some providers send Xtream live channels only
+// as 1 continuous MPEG-TS stream (allowed_output_formats: ["ts"]), so the HLS
+// path of Shaka Player and hls.js has no playlist to read. Shaka Player has no
+// parser for a continuous stream: with the MIME type video/mp2t it hands the
+// URL to the native pipeline (src=). mpegts.js reads the stream with fetch,
+// remuxes it to fragmented MP4 and feeds the <video> via MSE over 1
+// connection, so the native pipeline never requests the stream. A raw .ts channel plays through mpegts.js when it is
+// available; the setting "Live engine: mpegts.js" also sends Xtream live
+// channels to their .ts URL instead of .m3u8.
+const MPEGTS_SCRIPT = 'mpegts.js';
+let _mpegtsScript = null;  // the promise of the load
+let _mpegtsScriptFailed = false;
+const _mpegtsBroken = new Set();  // channels that mpegts.js could not play
+/**
+ * Loads mpegts.js one time.
+ * @return {!Promise<boolean>} True when the `mpegts` global is available.
+ */
+function loadMpegtsScript() {
+  if (typeof mpegts !== 'undefined') return Promise.resolve(true);
+  if (_mpegtsScript) return _mpegtsScript;
+  _mpegtsScript = new Promise(resolve => {
+                    const el = document.createElement('script');
+                    el.src = MPEGTS_SCRIPT;
+                    el.onload = () => resolve(typeof mpegts !== 'undefined');
+                    el.onerror = () => resolve(false);
+                    document.head.appendChild(el);
+                  }).then(ok => {
+    if (!ok) {
+      _mpegtsScriptFailed = true;
+      diagLog(`mpegts.js did not load (${MPEGTS_SCRIPT})`);
+    }
+    return ok;
+  });
+  return _mpegtsScript;
+}
+/**
+ * Tells if mpegts.js can play a live MPEG-TS stream. Before the load of the
+ * script, this function examines only the MediaSource API.
+ * @return {boolean}
+ */
+function mpegtsAvailable() {
+  if (typeof mpegts === 'undefined')
+    return !_mpegtsScriptFailed && typeof MediaSource !== 'undefined';
+  return !!mpegts.getFeatureList().mseLivePlayback;
+}
+function isRawTsUrl(url) {
+  return /\.ts(\?|#|$)/i.test(url || '') ||
+      /[?&](type|output)=(ts|mpegts)(&|#|$)/i.test(url || '');
+}
+/**
+ * Gives the MPEG-TS URL that mpegts.js plays for a live channel.
+ * @param {string} url The URL of the channel.
+ * @return {string} The .ts URL, or '' when the channel does not go to
+ *     mpegts.js.
+ */
+function mpegtsLiveUrl(url) {
+  if (_mpegtsBroken.has(url) || !mpegtsAvailable()) return '';
+  if (settings.liveEngine === 'mpegts' && XTREAM_LIVE_HLS.test(url))
+    return url.replace(XTREAM_LIVE_HLS, '$1.ts');
+  const n = nativeLiveUrl(url);  // .ts for an Xtream channel in _hlsBroken
+  return isRawTsUrl(n) ? n : '';
+}
+/**
+ * Plays a live channel through mpegts.js. The script loads on first use.
+ * @param {string} url The URL of the channel.
+ * @param {string} tsUrl The MPEG-TS URL that mpegts.js reads.
+ */
+function loadMpegtsSource(url, tsUrl) {
+  liveEngine.url = url;
+  liveEngine.tech = '';
+  if (typeof mpegts === 'undefined') {
+    liveEngine.engineWait = url;
+    afterLiveTeardown(() => {
+      if (liveEngine.engineWait === url) videoPlayer.load();
+    });
+    loadMpegtsScript().then(ok => {
+      if (liveEngine.engineWait !== url) return;
+      liveEngine.engineWait = '';
+      if (ok && mpegtsAvailable()) {
+        startMpegtsSource(url, tsUrl);
+      } else {
+        _mpegtsBroken.add(url);
+        liveHandToNative(url);
+      }
+    });
+    return;
+  }
+  startMpegtsSource(url, tsUrl);
+}
+/**
+ * Starts mpegts.js on a live MPEG-TS URL. `mpegts` must be loaded.
+ * @param {string} url The URL of the channel.
+ * @param {string} tsUrl The MPEG-TS URL.
+ */
+function startMpegtsSource(url, tsUrl) {
+  // A Shaka Player detach waits for its load to end, and a load on a
+  // TS-only provider can retry its playlist for HLS_RELAY_WAIT_MAX_MS (seen
+  // 2026-12-03). mpegts.js waits for the detach at most MPEGTS_TEARDOWN_WAIT_MS;
+  // a late detach that removes the src makes a stall, and the watchdog starts
+  // the channel again.
+  let started = false;
+  const go = fn => () => {
+    if (started) return;
+    started = true;
+    fn();
+  };
+  const start = go(() => {
+    if (liveEngine.url !== url || liveEngine.mpegts) return;
+    // The SourceBuffer of the C4 refuses appends at ~86 MB (see
+    // HLS_BUFFER_BYTES): keep at most 2 minutes behind the playhead
+    const back = Math.min(120, Math.max(30, settings.liveBuffer * 60));
+    // A catch-up archive has an end: not live, so mpegts.js ends the
+    // MediaSource and the <video> fires `ended`
+    const live = !(catchup && catchup.url === url);
+    const p = mpegts.createPlayer(
+        {type: 'mpegts', isLive: live, url: tsUrl}, {
+          enableWorker: false,  // a Worker from a blob: URL can fail on file://
+          enableStashBuffer: true,
+          stashInitialSize: 384 * 1024,
+          lazyLoad: false,  // a live stream must not pause its download
+          liveBufferLatencyChasing: false,
+          autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: back,
+          autoCleanupMinBackwardDuration: Math.floor(back * 0.75),
+          fixAudioTimestampGap: true
+        });
+    liveEngine.mpegts = p;
+    liveEngine.tech = 'MPEG-TS via mpegts.js';
+    p.on(mpegts.Events.ERROR, (type, detail, info) => {
+      if (liveEngine.mpegts !== p) return;
+      const what = `${type}/${detail}${
+          info && info.msg ? `: ${String(info.msg).slice(0, 120)}` : ''}`;
+      console.log('mpegts.js fatal error', what);
+      diagLog(`mpegts.js fatal ${what}${document.hidden ? ' (app hidden)' : ''}`);
+      noteStreamFail('mpegts.js', what, '');
+      if (document.hidden) {
+        liveEngine.resumeUrl = url;
+        liveEngineDestroy();
+        return;
+      }
+      // A media error means a stream that mpegts.js cannot read; a network
+      // error (one-connection account in use, relay down) is not the engine
+      const media = type === mpegts.ErrorTypes.MEDIA_ERROR;
+      if (media || ++_mpegtsNetFails > MPEGTS_NET_RETRIES) {
+        _mpegtsBroken.add(url);
+        _mpegtsNetFails = 0;
+        liveEngineDestroy();
+        liveHandToNative(url);
+        return;
+      }
+      // A catch-up continues from its position, not from the start
+      let again = url;
+      if (catchupMpegts() && catchup.url === url) {
+        catchupMpegtsPrepare(catchup, catchupPos());
+        again = catchup.url;
+      }
+      liveEngineDestroy();
+      liveEngine.url = again;  // a different channel meanwhile cancels it
+      setTimeout(() => {
+        if (liveEngine.url === again && !liveEngineActive())
+          loadLiveSource(again, `mpegts.js network error ${_mpegtsNetFails}`);
+      }, MPEGTS_RETRY_MS);
+    });
+    p.on(mpegts.Events.MEDIA_INFO, mi => {
+      if (liveEngine.mpegts !== p || !mi) return;
+      _mpegtsNetFails = 0;
+      const parts = [mi.videoCodec, mi.audioCodec].filter(Boolean);
+      if (mi.width && mi.height) parts.push(`${mi.width}×${mi.height}`);
+      if (mi.fps) {
+        parts.push(`${Math.round(mi.fps)} fps`);
+        liveEngine.fps = mi.fps;
+      }
+      liveEngine.tech = `MPEG-TS via mpegts.js · ${parts.join(' · ')}`;
+    });
+    p.attachMediaElement(videoPlayer);
+    p.load();
+    videoPlayer.play().catch(() => {});
+  });
+  afterLiveTeardown(start);
+  setTimeout(start, MPEGTS_TEARDOWN_WAIT_MS);
+}
+const MPEGTS_TEARDOWN_WAIT_MS = 2500;
+// A network error starts the channel again after MPEGTS_RETRY_MS, at most
+// MPEGTS_NET_RETRIES times in a row; then the native pipeline gets it
+const MPEGTS_RETRY_MS = 2000;
+const MPEGTS_NET_RETRIES = 3;
+let _mpegtsNetFails = 0;
+// ----- Catch-up through mpegts.js -----
+// The archive URL starts at a minute of the programme (`catchup.base`, s), and
+// the <video> time counts from there. A seek inside the buffer moves the
+// playhead; a seek outside it loads the archive again from the minute of the
+// target.
+function catchupMpegts() {
+  return !!(catchup && catchup.mpegts);
+}
+/** @return {number} The position in the catch-up programme (s). */
+function catchupPos() {
+  return (catchupMpegts() ? catchup.base : 0) + (videoPlayer.currentTime || 0);
+}
+/**
+ * Moves a catch-up to a position in the programme.
+ * @param {number} p The position (s).
+ */
+function catchupSeek(p) {
+  if (catchupMpegts()) {
+    const rel = p - catchup.base, b = videoPlayer.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (rel >= b.start(i) && rel <= b.end(i) - 0.5) {
+        videoPlayer.currentTime = rel;
+        return;
+      }
+    }
+    catchupMpegtsPrepare(catchup, p);
+    diagLog(`Catch-up: archive from ${Math.round(catchup.base / 60)} min`);
+    loadLiveSource(catchup.url, 'catch-up seek');
+    videoPlayer.play().catch(() => {});
+    return;
+  }
+  try {
+    videoPlayer.currentTime = p;
+  } catch (_) { /* not seekable yet */
+  }
+}
+/**
+ * Points a mpegts.js catch-up at the archive from the minute of a position.
+ * @param {!Object} c The catch-up.
+ * @param {number} p The position in the programme (s).
+ */
+function catchupMpegtsPrepare(c, p) {
+  const ch = channels[c.chIdx];
+  if (!ch) return;
+  const last = Math.max(0, Math.floor((c.dur - 60) / 60) * 60);
+  c.base = Math.max(0, Math.min(Math.floor(p / 60) * 60, last));
+  c.url = catchupUrl(ch, c.prog, c.base);
+  c.seekTo = 0;
+}
+/** Stops mpegts.js. Its detach removes the src of the <video>. */
+function mpegtsDestroy() {
+  const p = liveEngine.mpegts;
+  if (!p) return;
+  liveEngine.mpegts = null;
+  try {
+    p.pause();
+    p.unload();
+    p.detachMediaElement();
+    p.destroy();
+  } catch (_) { /* already gone */
+  }
 }
 // The provider starts a relay when the first viewer connects. The first
 // playlist of a cold relay has 1 segment and #EXT-X-ENDLIST (seen on
@@ -536,6 +797,7 @@ function liveEngineDestroy(keepShaka = false) {
     }
     liveEngine.hls = null;
   }
+  mpegtsDestroy();
   if (liveEngine.shaka) {
     const p = liveEngine.shaka;
     liveEngine.shaka = null;
@@ -593,6 +855,14 @@ function liveHandToNative(url) {
   }
   if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
       channels[currentChannelIndex].url === url) {
+    // The .ts fallback of a failed HLS channel goes to mpegts.js, not to the
+    // native MPEG-TS demuxer
+    const tsUrl = mpegtsLiveUrl(url);
+    if (tsUrl) {
+      liveEngineDestroy();
+      loadMpegtsSource(url, tsUrl);
+      return;
+    }
     umsNoteCurrentId();
     setNativeSrc(nativeLiveUrl(url));
     liveUmsRefresh();
@@ -610,6 +880,14 @@ function loadLiveSource(url, cause = '') {
   if (cause) {
     const ch = channels[currentChannelIndex];
     diagLog(`Live start (${cause}): ${ch ? ch.name.slice(0, 60) : url}`);
+  }
+  // A raw MPEG-TS channel (or an Xtream channel with the mpegts.js setting)
+  // plays through mpegts.js
+  const tsUrl = mpegtsLiveUrl(url);
+  if (tsUrl) {
+    liveEngineDestroy();
+    loadMpegtsSource(url, tsUrl);
+    return true;
   }
   const engine = isHlsUrl(url) && !_hlsBroken.has(url) ? liveMseEngine() : '';
   // An attached Shaka Player keeps its MediaSource for the next load
@@ -1883,6 +2161,9 @@ let _stepPos = null;   // VOD and catch-up (s)
 let _stepWall = null;  // live (clock ms)
 
 function _seekRange() {
+  // A catch-up through mpegts.js: the full programme (catchupSeek loads the
+  // archive again outside the buffer)
+  if (catchupMpegts() && !vodPlay.active) return {start: 0, end: catchup.dur};
   // A catch-up through Shaka Player is a VOD playlist: the full programme is
   // seekable
   if (liveEngineActive() && !vodPlay.active && !catchup) {
@@ -2022,9 +2303,13 @@ function _flushStep() {
   if (_stepPos !== null) {
     const p = _stepPos;
     _stepPos = null;
-    try {
-      videoPlayer.currentTime = p;
-    } catch (_) { /* not seekable yet */
+    if (catchup && !vodPlay.active) {
+      catchupSeek(p);
+    } else {
+      try {
+        videoPlayer.currentTime = p;
+      } catch (_) { /* not seekable yet */
+      }
     }
     videoPlayer.play().catch(() => {});
   }
@@ -2067,7 +2352,9 @@ function playerStep(sign) {
   }
   const range = _seekRange();
   const end = isFinite(range.end) && range.end > 0 ? range.end - 1 : Infinity;
-  const base = _stepPos !== null ? _stepPos : (videoPlayer.currentTime || 0);
+  const pos = catchup && !vodPlay.active ? catchupPos() :
+                                           (videoPlayer.currentTime || 0);
+  const base = _stepPos !== null ? _stepPos : pos;
   _stepPos = Math.max(range.start, Math.min(end, base + sign * 10));
   _queueStep();
   showVodOsd();
@@ -2104,7 +2391,9 @@ function _startHold(dir) {
     startNativeRate(dir);
     return;
   }
-  if (!live) _scrubPos = videoPlayer.currentTime || 0;
+  if (!live)
+    _scrubPos = catchup && !vodPlay.active ? catchupPos() :
+                                             (videoPlayer.currentTime || 0);
   if (vodPlay.osdTimer) {
     clearTimeout(vodPlay.osdTimer);
     vodPlay.osdTimer = null;
@@ -2182,9 +2471,13 @@ function _stopHold() {
     // VOD and catch-up: one seek to the scrubbed position, then resume
     const target = _scrubPos;
     _scrubPos = null;
-    try {
-      videoPlayer.currentTime = target;
-    } catch (_) { /* not seekable yet */
+    if (catchup && !vodPlay.active) {
+      catchupSeek(target);
+    } else {
+      try {
+        videoPlayer.currentTime = target;
+      } catch (_) { /* not seekable yet */
+      }
     }
     videoPlayer.play().catch(() => {});
     if (playerActive()) showVodOsd();

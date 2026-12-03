@@ -262,12 +262,20 @@ function xtreamNoteEpgOffset(ep) {
       }
     });
 }
-function catchupUrl(ch, prog) {
-  const mins = Math.max(1, Math.ceil((prog.stop - prog.start) / 60000));
+/**
+ * @param {!Object} ch The channel.
+ * @param {!Object} prog The programme.
+ * @param {number=} offSec Seconds after the programme start where the archive
+ *     starts, a multiple of 60 (mpegts.js catch-up seeks).
+ * @return {string} The timeshift URL.
+ */
+function catchupUrl(ch, prog, offSec = 0) {
+  const start = prog.start + offSec * 1000;
+  const mins = Math.max(1, Math.ceil((prog.stop - start) / 60000));
   return `${_xt.base}/timeshift/${encodeURIComponent(_xt.user)}/${
       encodeURIComponent(_xt.pass)}/${mins}/${
       fmtTimeshiftStart(
-          epgUnshiftTime(prog.start), _xt.tz,
+          epgUnshiftTime(start), _xt.tz,
           prog.tsOff)}/${ch.streamId}.${
       catchupExt()}`;  // archive is indexed by provider time
 }
@@ -278,6 +286,8 @@ function catchupUrl(ch, prog) {
 // of the session use the .ts URL immediately.
 let _catchupHlsFailed = false;
 function catchupExt() {
+  // mpegts.js reads the archive as MPEG-TS (a TS-only provider has no HLS)
+  if (settings.liveEngine === 'mpegts' && mpegtsAvailable()) return 'ts';
   return liveMseEngine() === 'shaka' && !_catchupHlsFailed ? 'm3u8' : 'ts';
 }
 /**
@@ -439,6 +449,11 @@ function startCatchup(chIdx, prog, startAt) {
   }
   currentChannelIndex = chIdx;
   _reloadAttempts = 0;
+  // mpegts.js cannot seek outside its buffer: the archive URL starts at the
+  // minute of the start position instead
+  const viaMpegts = settings.liveEngine === 'mpegts' && mpegtsAvailable() &&
+      catchupExt() === 'ts';
+  const base = viaMpegts && startAt > 0 ? Math.floor(startAt / 60) * 60 : 0;
   catchup = {
     chIdx,
     // The live version to go back to: the version that played (with the
@@ -447,9 +462,11 @@ function startCatchup(chIdx, prog, startAt) {
     bestFrom: sameCh ? (catchup ? catchup.bestFrom : _bestFrom) : -1,
     bestIdx: sameCh ? (catchup ? catchup.bestIdx : _bestIdx) : -1,
     prog,
-    url: catchupUrl(ch, prog),
+    url: catchupUrl(ch, prog, base),
     dur: (prog.stop - prog.start) / 1000,
-    seekTo: startAt > 0 ? startAt : 0
+    seekTo: !viaMpegts && startAt > 0 ? startAt : 0,
+    mpegts: viaMpegts,
+    base  // seconds of the programme before the start of the archive URL
   };
   videoPlayer.pause();
   umsNoteCurrentId();
