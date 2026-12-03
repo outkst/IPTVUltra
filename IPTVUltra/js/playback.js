@@ -611,7 +611,11 @@ function reloadStream(auto, cause) {
   const c = catchup && catchup.chIdx === currentChannelIndex ? catchup : null;
   // A catch-up continues from the position in the program. Before the
   // metadata of the stream, the position is not known: keep the last value.
-  if (c && videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0)
+  if (c && c.mpegts) {
+    // mpegts.js: the archive loads again from the minute of the position
+    if (videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0)
+      catchupMpegtsPrepare(c, catchupPos());
+  } else if (c && videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0)
     c.seekTo = videoPlayer.currentTime;
   const url = c ? c.url : channels[currentChannelIndex].url;
   const wasPlaying = !videoPlayer.paused;

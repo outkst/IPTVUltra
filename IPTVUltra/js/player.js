@@ -288,7 +288,7 @@ function updateLiveOsd() {
     // A scrub or a step that waits shows its virtual position
     const pos = _scrubPos !== null ? _scrubPos :
         _stepPos !== null          ? _stepPos :
-                                     (videoPlayer.currentTime || 0);
+                                     catchupPos();
     const pct = dur ? Math.min(100, pos / dur * 100) : 0;
     document.getElementById('vodBarFill').style.width = pct + '%';
     document.getElementById('vodBarKnob').style.left = pct + '%';

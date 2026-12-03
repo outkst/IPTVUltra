@@ -325,7 +325,7 @@ function settingsRows() {
       type: 'choice',
       label: 'Live engine',
       sub:
-          'Plays HLS channels with the rewind buffer. Shaka Player also plays E-AC-3 audio in MPEG-TS segments, which hls.js cannot play',
+          'Plays HLS channels with the rewind buffer. Shaka Player also plays E-AC-3 audio in MPEG-TS segments, which hls.js cannot play. mpegts.js plays Xtream live channels as raw MPEG-TS, for providers that offer only TS',
       options: LIVE_ENGINE_OPTIONS,
       get: () => settings.liveEngine,
       set: v => {
@@ -334,6 +334,7 @@ function settingsRows() {
         preloadEngineScript();
         _hlsBroken.clear();  // the other engine can play a channel that this
                              // one could not
+        _mpegtsBroken.clear();
         if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
             settings.liveBuffer > 0)
           reloadStream(false, 'Settings');

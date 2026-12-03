@@ -118,8 +118,10 @@ const LIVE_BUFFER_OPTIONS = [
 ];
 // The MSE engine that plays HLS channels with the rewind buffer. Shaka Player
 // also reads E-AC-3 audio in MPEG-TS segments, which hls.js cannot read.
-const LIVE_ENGINE_OPTIONS =
-    [{v: 'shaka', label: 'Shaka Player'}, {v: 'hls', label: 'hls.js'}];
+const LIVE_ENGINE_OPTIONS = [
+  {v: 'shaka', label: 'Shaka Player'}, {v: 'hls', label: 'hls.js'},
+  {v: 'mpegts', label: 'mpegts.js (Xtream as MPEG-TS)'}
+];
 // Groups of event channels (PPV) whose names carry the event time: sort by
 // start time, optionally hide finished ones
 const PPV_EVENT_OPTIONS = [
