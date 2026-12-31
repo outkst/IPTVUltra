@@ -1,9 +1,11 @@
 /**
  * @fileoverview Tests of the live player with a stub of Shaka Player: the
  * catch-up position, a paused channel, the selected tracks, the versions of a
- * channel, the captions, and AV sync.
+ * channel, the captions, and AV sync. One test uses the hls.js of the app.
  */
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const {loadApp, test, runTests} = require('./play-harness');
 
 // The parts of Shaka Player that live-engine.js uses. `loads` has each load.
@@ -233,6 +235,115 @@ test(
       assert.strictEqual(active(app, 'texts'), '31');
       assert.strictEqual(active(app, 'audios'), '31');
     });
+
+/** hls.js with a stub network. `en` has more attributes of the first track. */
+async function hlsApp(en) {
+  const media = (type, name, lang, more) =>
+      `#EXT-X-MEDIA:TYPE=${type},GROUP-ID="g",NAME="${name}",LANGUAGE="${
+          lang}",AUTOSELECT=YES,${more}URI="/${type}${lang}.m3u8"\n`;
+  const master = '#EXTM3U\n' + media('AUDIO', 'English', 'en', 'DEFAULT=YES,') +
+      media('AUDIO', 'Spanish', 'es', '') +
+      media('SUBTITLES', 'English', 'en', en) +
+      media('SUBTITLES', 'Spanish', 'es', '') +
+      '#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="avc1.4d401f,mp4a.40.2",' +
+      'AUDIO="g",SUBTITLES="g"\n/v.m3u8\n';
+  const list = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n' +
+      '#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:10,\n/5.ts\n';
+  class Xhr {
+    open(method, url) {
+      this.url = this.responseURL = url;
+      this.readyState = 1;
+    }
+    setRequestHeader() {}
+    getResponseHeader() {
+      return null;
+    }
+    getAllResponseHeaders() {
+      return '';
+    }
+    abort() {
+      this.stopped = true;
+    }
+    send() {
+      setImmediate(() => {
+        if (this.stopped || /\.ts/.test(this.url)) return;
+        this.status = 200;
+        this.response = this.responseText =
+            /live/.test(this.url) ? master : list;
+        for (this.readyState = 2; this.readyState <= 4; this.readyState += 2)
+          this.onreadystatechange && this.onreadystatechange();
+      });
+    }
+  }
+  class SourceBuffer {
+    appendBuffer() {}
+    remove() {}
+  }
+  class MediaSource {
+    static isTypeSupported() {
+      return true;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class Url extends URL {
+    static createObjectURL() {
+      return 'blob:1';
+    }
+    static revokeObjectURL() {}
+  }
+  const app = loadApp({
+    realTime: true,
+    globals: {XMLHttpRequest: Xhr, SourceBuffer, MediaSource, URL: Url}
+  });
+  app.video.addTextTrack = () =>
+      ({mode: 'hidden', cues: [], addCue() {}, removeCue() {}});
+  const dir =
+      process.env.APP_DIR || path.join(__dirname, '..', '..', 'IPTVUltra');
+  app.run('globalThis.self = globalThis');
+  app.run(fs.readFileSync(path.join(dir, 'hls.min.js'), 'utf8'));
+  app.run(`settings.liveEngine = 'hls'; currentPlaylistType = 'm3u';
+    channels = [{name: 'A', url: 'http://p/live.m3u8', group: '', tvgId: ''}];
+    buildChannelIndexMap();
+    currentFilteredChannels = channels;`);
+  /** Runs `code`, and waits for the tracks of the next hls.js. */
+  app.load = async (code) => {
+    app.run(`globalThis.oldHls = liveEngine.hls; ${code}`);
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      if (app.run(`!!liveEngine.hls && liveEngine.hls !== oldHls &&
+              liveEngine.hls.subtitleTracks.length === 2`))
+        break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  app.tracks = () => app.run(`[liveEngine.hls.subtitleTrack,
+      liveEngine.hls.subtitleDisplay, liveEngine.hls.audioTrack].join()`);
+  return app;
+}
+for (const en of ['', 'DEFAULT=YES,'])
+  test(
+      `hls.js: the selected captions stay after a reload${
+          en && ' (with a default track)'}`,
+      async () => {
+        const app = await hlsApp(en);
+        await app.load('selectChannel(0)');
+        assert.strictEqual(app.tracks(), '-1,false,0');
+        pick(app, `t.kind === 'sub' && t.hls === 1`);
+        pick(app, `t.kind === 'audio' && t.hls === 1`);
+        assert.strictEqual(app.tracks(), '1,true,1');
+        await app.load(`reloadStream(true, 'watchdog')`);
+        assert.strictEqual(app.tracks(), '1,true,1');
+        // "Off" also stays
+        pick(app, `t.kind === 'sub' && t.hls === -1`);
+        await app.load(`reloadStream(true, 'watchdog')`);
+        assert.strictEqual(app.tracks(), '-1,false,1');
+        // The setting that starts the subtitles
+        app.run(`settings.subAuto = true; settings.subLang = 'any';
+            _livePick.sub = undefined`);
+        await app.load(`reloadStream(true, 'watchdog')`);
+        assert.strictEqual(app.tracks(), '0,true,1');
+      });
 
 test(
     'a version that failed gets a new try after 5 min of good playback',

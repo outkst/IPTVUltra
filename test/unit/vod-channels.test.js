@@ -21,7 +21,8 @@ test('different channels are not versions of each other', () => {
          ['HBO (East)', 'HBO (West)'], ['HBO (E)', 'HBO (W)'],
          ['AR| الجزيرة HD', 'AR| العربية FHD'],
          ['RU| Первый канал FHD', 'RU| Матч ТВ HD'],
-         ['ITV HD', 'ITV HD+1'], ['Canal HD', 'Canal⁺ HD']])
+         ['ITV HD', 'ITV HD+1'], ['Canal HD', 'Canal⁺ HD'],
+         ['CNN (US)', 'CNN (UK)'], ['BBC One (UK)', 'BBC One HD']])
     assert.strictEqual(sameChannel(run, a, b), false, `${a} / ${b}`);
 });
 
@@ -34,7 +35,10 @@ test('the versions of 1 channel stay versions', () => {
          ['US: ESPN (D)', 'US: ESPN (H)'], ['TNT', 'TNT (60FPS)'],
          ['RTL HD', 'RTL HD+'], ['Canal+ HD', 'Canal⁺ FHD'],
          ['RU| Матч ТВ', 'RU| Матч ТВ HD'], ['⚽️ Sport 1', 'Sport 1 HD'],
-         ['BBC One', 'BBC One (720p) [Not 24/7]']])
+         ['BBC One', 'BBC One (720p) [Not 24/7]'],
+         ['TRT World (1080i)', 'TRT World HD'], ['CNN (HDR)', 'CNN FHD'],
+         ['CNN [FHD 60fps]', 'CNN (Backup 2)'],
+         ['CNN \ua730\u029c\u1d05', 'CNN HD']])
     assert.strictEqual(sameChannel(run, a, b), true, `${a} / ${b}`);
 });
 

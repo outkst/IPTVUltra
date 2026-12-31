@@ -743,7 +743,11 @@ function loadHlsSource(url) {
   });
   liveEngine.hls = hls;
   hls.on(Hls.Events.ERROR, (_, data) => onHlsError(url, data));
-  hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, applyHlsTrackPrefs);
+  // hls.js selects its own subtitle track immediately after this event. Thus,
+  // the selection of the app comes after it.
+  hls.on(
+      Hls.Events.SUBTITLE_TRACKS_UPDATED,
+      () => setTimeout(applyHlsTrackPrefs, 0));
   hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, applyHlsTrackPrefs);
   hls.on(Hls.Events.MANIFEST_PARSED, liveTechFromHls);
   hls.on(Hls.Events.LEVEL_SWITCHED, liveTechFromHls);

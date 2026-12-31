@@ -771,14 +771,17 @@ function altIsEvent(ch) {
 // Small letters and digits that providers use as a decoration ("ᵁᴴᴰ", "ʀᴀᴡ"),
 // and the variation selectors of emojis
 const _RE_ALT_DECOR =
-    /[\u00aa\u00b2\u00b3\u00b9\u00ba\u0250-\u0258\u025a-\u02ff\u1d00-\u1dbf\u2070-\u209f\u2c7d\ufe0e\ufe0f]+/g;
+    /[\u00aa\u00b2\u00b3\u00b9\u00ba\u0250-\u0258\u025a-\u02ff\u1d00-\u1dbf\u2070-\u209f\u2c7d\ua730\ua731\ufe0e\ufe0f]+/g;
 // A quality tag, also with a plus sign ("HD+")
 const _RE_ALT_TAGS = new RegExp(_RE_NAME_TAGS.source + '\\+*(?!\\d)', 'g');
-// A frame rate or the letter of a source in brackets: "(60fps)", "(D)". "(E)"
-// and "(W)" can be East and West, thus they stay. "[Not 24/7]" and
-// "[Geo-blocked]" are notes of public M3U lists.
-const _RE_ALT_SOURCE =
-    /[([](?:\d{2,3} ?fps|[a-df-vx-z]|not 24\/7|geo-?blocked)[)\]]/g;
+// Brackets that have only words about the quality: "(1080i)", "[FHD 60fps]",
+// "(Backup 2)"
+const _RE_ALT_QUALITY =
+    /[([](?:[\s/|,+-]*(?:(?:full[ -]?|u|f)?hd|sd|hq|lq|hdr(?:10)?|[48]k|hevc|h\.?26[45]|(?:8|10)[ -]?bit|raw|vip|backup(?: ?\d+)?|\d{3,4}[pi](?:\d{2,3})?|\d{2,3} ?fps)(?![\p{L}\p{N}]))+[\s/|,+-]*[)\]]/gu;
+// The letter of a source in brackets: "(D)". "(E)" and "(W)" can be East and
+// West, thus they stay. "[Not 24/7]" and "[Geo-blocked]" are notes of public
+// M3U lists.
+const _RE_ALT_SOURCE = /[([](?:[a-df-vx-z]|not 24\/7|geo-?blocked)[)\]]/g;
 const _RE_ALT_SEP = /[^\p{L}\p{M}\p{N}]+/gu;
 /**
  * The name key for the versions of a channel. The key keeps each part that can
@@ -808,6 +811,7 @@ function channelNameKey(name) {
       .toLowerCase()
       .replace(/⁺/g, '+')
       .replace(_RE_ALT_DECOR, ' ')
+      .replace(_RE_ALT_QUALITY, ' ')
       .replace(_RE_ALT_TAGS, ' ')
       .replace(_RE_ALT_SOURCE, ' ')
       .replace(/\+/g, 'plus')
@@ -1425,20 +1429,81 @@ function resolveEpgId(tvgId) {
   return epgIdMap.get(tvgId.toLowerCase()) || null;
 }
 // The channelNameKey of each <display-name> of the last XMLTV file (M3U) -> the
-// channel id. replaceChannelList uses it for a new list.
+// channel id. replaceChannelList uses it for a new list. The key '2:' + name
+// tells that a second channel has the same name.
 let _epgNameMap = null;
+// A country code, or the word East, in brackets. These are not here: "(West)",
+// because the name with no mark is usually the East feed, "(E)" and "(W)", and
+// the codes that are also US states ("CA", "DE").
+const _RE_REGION =
+    /[([] ?(?:east|(usa?|uk|gb|ie|au|nz|fr|es|it|pt|nl|be|ch|at|pl|se|no|dk|fi|gr|tr|ro|bg|hr|rs|cz|sk|hu|br|mx)) ?[)\]]/g;
+// The country at the end of an XMLTV id: "BBCOne.uk", "CNN.us2"
+const _RE_ID_COUNTRY = /\.(?!hd|sd|tv)([a-z]{2}|usa)\d?(?:@\w+)?$/;
+const countryCode = (c) => c === 'usa' ? 'us' : c === 'gb' ? 'uk' : c;
+/**
+ * The channelNameKey of a name with no country code and no "East" in brackets.
+ * @param {string} name The name of a channel.
+ * @return {{key: string, country: string}} `country` is '' for a name with no
+ *     country code. `key` is '' for a name with 2 different ones.
+ */
+function regionNameKey(name) {
+  let country = '', mixed = false;
+  const rest = String(name || '').toLowerCase().replace(_RE_REGION, (_, c) => {
+    if (c && country && countryCode(c) !== country) mixed = true;
+    if (c) country = countryCode(c);
+    return ' ';
+  });
+  return {key: mixed ? '' : channelNameKey(rest), country};
+}
+/**
+ * Finds the XMLTV channel of a name with a country code or "East" in brackets,
+ * when no XMLTV channel has the full name: "BBC One (UK)" ↔ "BBC One". Only 1
+ * XMLTV channel can have the name with no mark, and its id must not have a
+ * different country. If the id has no country, the playlist must not have the
+ * same name with a different country or with no country.
+ * @param {!Map<string, string>} nameMap See _epgNameMap.
+ * @param {string} name The name of a channel.
+ * @param {function(): !Map<string, string>} countries Gives the regionNameKey
+ *     of each channel in the playlist -> its country, or '*' for more than 1.
+ * @return {(string|undefined)} The XMLTV id.
+ */
+function epgIdByRegionName(nameMap, name, countries) {
+  _RE_REGION.lastIndex = 0;
+  if (!_RE_REGION.test(String(name || '').toLowerCase())) return undefined;
+  const {key, country} = regionNameKey(name);
+  const cid = key ? nameMap.get(key) : undefined;
+  if (!cid || nameMap.has('2:' + key)) return undefined;
+  if (!country) return cid;
+  const m = _RE_ID_COUNTRY.exec(cid.toLowerCase());
+  const same =
+      m ? countryCode(m[1]) === country : countries().get(key) === country;
+  return same ? cid : undefined;
+}
 // XMLTV channels whose tvg-id matches nothing get their guide data by name:
 // "BBC One HD" ↔ <display-name>BBC One</display-name>. A channel with a tvg-id
 // is aliased in epgIdMap; one without gets the XMLTV id as its tvgId (its
 // favorite key moves with it). The names must have the same channelNameKey: the
 // guide of a different channel ("ESPN" for "ESPN+") is worse than no guide.
+// epgIdByRegionName has the only exception.
 function applyEpgNameFallback(nameMap) {
   if (!nameMap || !nameMap.size || currentPlaylistType !== 'm3u') return 0;
   let n = 0, removed = 0;
+  let byCountry = null;  // built on first need
+  const countries = () => {
+    if (byCountry) return byCountry;
+    byCountry = new Map();
+    for (const c of channels) {
+      const {key, country} = regionNameKey(c.name);
+      const was = byCountry.get(key);
+      byCountry.set(key, was === undefined || was === country ? country : '*');
+    }
+    return byCountry;
+  };
   for (let i = 0; i < channels.length; i++) {
     const ch = channels[i];
     if (!ch.tvgIdFromName && resolveEpgId(ch.tvgId)) continue;
-    const cid = nameMap.get(channelNameKey(ch.name));
+    const cid = nameMap.get(channelNameKey(ch.name)) ||
+        epgIdByRegionName(nameMap, ch.name, countries);
     if (ch.tvgIdFromName) {
       if (ch.tvgId === cid) continue;
       // An id from an earlier XMLTV file, or from the name rule of an earlier
@@ -1576,7 +1641,10 @@ async function loadEPG(url, quiet = false) {
             if (nmM) {
               newIdMap.set(copyStr(nmM[1].toLowerCase().trim()), cid);
               const nn = channelNameKey(unescapeXml(nmM[1]));
-              if (nn && !newNameMap.has(nn)) newNameMap.set(copyStr(nn), cid);
+              if (nn && !newNameMap.has(nn))
+                newNameMap.set(copyStr(nn), cid);
+              else if (nn && newNameMap.get(nn) !== cid)
+                newNameMap.set('2:' + copyStr(nn), cid);
             }
           }
         }

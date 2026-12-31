@@ -431,6 +431,84 @@ test('M3U guide by name: a different channel gets no guide', async () => {
   assert.strictEqual(app.run('alternateSources(3).length'), 0);
 });
 
+/**
+ * The titles that the channels of an M3U list get from an XMLTV file. An XMLTV
+ * channel is a name, or [name, id].
+ */
+async function guideByName(names, xmltv) {
+  const app = await loaded(async (url, init, t) => {
+    if (!/epg/.test(url)) return reply(m3uFile(names));
+    let xml = xmlFile(t, xmltv.map((x) => [].concat(x)[0]));
+    xmltv.forEach((x, i) => {
+      if (Array.isArray(x)) xml = xml.split(`"x${i}"`).join(`"${x[1]}"`);
+    });
+    return reply(xml);
+  }, LOAD_M3U);
+  const titles = names.map((_, i) => now(app, i));
+  return {app, titles: titles.map((t) => t && t.replace('Show of ', ''))};
+}
+
+test('M3U guide by name: all marks of the picture quality', async () => {
+  const names = [
+    '(1080i)', '(1080p50)', '(Full HD)', '(8K)', '(HDR)', '(4K HDR)', '(HQ)',
+    '(LQ)', '[FHD 60fps]', '(HD 50fps)', '(FHD/HEVC)', '(Backup 2)', '(FHD+)',
+    '\ua730\u029c\u1d05', '\ua731\u1d05', '(720p) [Not 24/7]'
+  ].map((q) => 'CNN ' + q);
+  const {titles} = await guideByName(names, ['CNN']);
+  assert.deepStrictEqual(titles, names.map(() => 'CNN'));
+  // These brackets have other words
+  const other = ['CNN (HD Asia)', 'CNN (4)', 'CNN (HDTV)', 'CNN (Vipers)'];
+  assert.deepStrictEqual(
+      (await guideByName(other, ['CNN'])).titles, other.map(() => null));
+});
+
+test(
+    'M3U guide by name: a country or East in brackets, when it is clear',
+    async () => {
+      for (const [names, xmltv, want] of [
+               [
+                 ['BBC One (UK)', 'CNN (US) HD', '[US] ESPN HD', 'AMC (East)'],
+                 ['BBC One', 'CNN', 'ESPN', 'AMC'],
+                 ['BBC One', 'CNN', 'ESPN', 'AMC']
+               ],
+               // The full name is first
+               [['CNN (US)'], ['CNN', 'CNN (US)'], ['CNN (US)']],
+               // 2 channels with the name
+               [['CNN (US)'], [['CNN', 'a'], ['CNN HD', 'b']], [null]],
+               // A different country in the file: its name or its id
+               [['CNN (US)'], ['CNN (UK)'], [null]],
+               [
+                 ['CNN (US)', 'ITV (UK)'],
+                 [['CNN', 'CNN.uk'], ['ITV', 'ITV.gb']], [null, 'ITV']
+               ],
+               // The playlist has 2 of them
+               [['CNN (US)', 'CNN (UK)'], ['CNN'], [null, null]],
+               [['CNN (US)', 'CNN'], ['CNN'], [null, 'CNN']],
+               [
+                 ['CNN (US)', 'CNN (UK)', 'CNN HD'], [['CNN', 'CNN.us2']],
+                 ['CNN', null, 'CNN']
+               ],
+               [['CNN (US)', 'CNN HD (USA)'], ['CNN'], ['CNN', 'CNN']],
+               [['CNN (US) (UK)'], ['CNN'], [null]],
+               // Different feeds and different channels
+               [['AMC (East)', 'AMC (West)'], ['AMC'], ['AMC', null]],
+               [['AMC (East)'], ['AMC (West)'], [null]],
+               [['HBO (E)', 'HBO (W)'], ['HBO'], [null, null]],
+               [['ESPN+ (US)', 'ESPN'], ['ESPN'], [null, 'ESPN']], [
+                 ['FOX (WPGH)', 'FOX (KTTV)'], ['FOX', 'FOX (WPGH)'],
+                 ['FOX (WPGH)', null]
+               ]]) {
+        const {app, titles} = await guideByName(names, xmltv);
+        assert.deepStrictEqual(titles, want, `${names} / ${xmltv}`);
+        // Different channels do not become versions through the id
+        want.forEach((w, i) => {
+          if (!w)
+            assert.strictEqual(
+                app.run(`alternateSources(${i}).length`), 0, names[i]);
+        });
+      }
+    });
+
 test(
     'M3U with no EPG URL: the program of an event name starts and stops',
     async () => {

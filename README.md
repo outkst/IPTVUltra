@@ -164,7 +164,9 @@ have. You can use it with no EPG URL.
 
 The app finds the program data of a channel by its EPG ID, or by its name. For
 the name, the app ignores the picture quality, for example `HD`. All other parts
-of the name must be the same: `ESPN+` does not get the data of `ESPN`.
+of the name must be the same: `ESPN+` does not get the data of `ESPN`. There is
+1 exception: `BBC One (UK)` or `AMC (East)` can get the data of `BBC One` or
+`AMC`. The app does this only when it is clear which channel is correct.
 
 ## Before you start
 
