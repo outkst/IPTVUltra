@@ -9,11 +9,21 @@
 // Recently Added and "Search all". Playback reuses the single <video>, moved
 // into an app-owned full-viewport container so the OSD can draw over it.
 const VOD_COLS = 6;
-const VOD_PROGRESS_MAX = 300;
+const VOD_PROGRESS_MAX = 1000;  // approximately 350 KB of the storage
 const VOD_MIN_RESUME_S = 120;  // nothing counts as "in progress" before 2
                                // minutes (10% for very short items)
 function vodMinResume(dur) {
   return dur > 0 ? Math.min(VOD_MIN_RESUME_S, dur * 0.1) : VOD_MIN_RESUME_S;
+}
+// Until 3.18, an episode of season 0 (Specials) had the season null in its
+// entry, and the entry was always the last one of the series. Correct these
+// entries.
+for (const k in vodProgress) {
+  const e = vodProgress[k];
+  if (e && e.kind === 'episode' && e.season === null) {
+    e.season = 0;
+    e.lastOfSeries = false;
+  }
 }
 const VOD_NEXT_COUNTDOWN = 10;
 let vodGrid = {cols: VOD_COLS, cardW: 0, rowH: 0, total: 0};
@@ -282,6 +292,10 @@ async function loadVodCats(mode) {
   const raw = await xtApi(
       mode === 'movies' ? 'get_vod_categories' : 'get_series_categories');
   vodCheckPlaylist(xt);
+  if (!Array.isArray(raw))
+    diagLog(`${
+        mode === 'movies' ? 'Movies' :
+                            'Series'}: the provider sent no category list`);
   const cats = Array.isArray(raw) ?
       raw.map(c => ({
                 id: String(c.category_id),
@@ -289,6 +303,9 @@ async function loadVodCats(mode) {
                 adult: isAdultName(c.category_name)
               })) :
       [];
+  // An empty answer does not stay: the app asks again the next time, and
+  // vodVisible uses the names and the genres
+  if (!cats.length) return;
   if (mode === 'movies')
     vodCats = cats;
   else
@@ -306,7 +323,7 @@ async function loadVodCategory(mode, catId) {
       raw.map(mode === 'movies' ? normMovie : normSeries) :
       [];
   items.sort((a, b) => b.added - a.added);
-  cache.set(catId, items);
+  if (items.length) cache.set(catId, items);  // an empty answer does not stay
   return items;
 }
 // Full catalog, fetched once per mode per session; chunk-parsed so the UI stays
@@ -324,14 +341,13 @@ function loadVodAll(mode) {
     const text = await resp.text();
     await new Promise(r => setTimeout(r, 0));
     const raw = JSON.parse(text);
+    if (!Array.isArray(raw)) throw new Error('the provider sent no list');
     const norm = mode === 'movies' ? normMovie : normSeries;
     const out = [];
-    if (Array.isArray(raw)) {
-      for (let i = 0; i < raw.length; i += 2000) {
-        const end = Math.min(i + 2000, raw.length);
-        for (let j = i; j < end; j++) out.push(norm(raw[j]));
-        await new Promise(r => setTimeout(r, 0));
-      }
+    for (let i = 0; i < raw.length; i += 2000) {
+      const end = Math.min(i + 2000, raw.length);
+      for (let j = i; j < end; j++) out.push(norm(raw[j]));
+      await new Promise(r => setTimeout(r, 0));
     }
     vodCheckPlaylist(xt);  // a stale error: the screens ignore it
     const recent = out.slice().sort((a, b) => b.added - a.added).slice(0, 60);
@@ -424,13 +440,20 @@ function movieProgress(item) {
   const e = vodProgress[progressKeyFor('movie', item.id)];
   return e && !e.watched && e.dur && e.pos >= vodMinResume(e.dur) ? e : null;
 }
+// Removes a title from Continue Watching. The Watched marks of a series stay:
+// `cwOff` hides the series until a new episode plays or gets a mark.
 function removeVodProgress(item) {
   const prefix = `${_activePlaylistKey || '_'}|`;
   if (item.kind === 'movie')
     delete vodProgress[prefix + 'm:' + item.id];
   else
-    for (const k of Object.keys(vodProgress))
-      if (k.startsWith(prefix + 'e:' + item.id + ':')) delete vodProgress[k];
+    for (const k of Object.keys(vodProgress)) {
+      if (!k.startsWith(prefix + 'e:' + item.id + ':')) continue;
+      if (vodProgress[k].watched)
+        vodProgress[k].cwOff = true;
+      else
+        delete vodProgress[k];
+    }
   saveJson('iptv_vod_progress', vodProgress);
 }
 function episodeProgress(seriesId, epId) {
@@ -590,6 +613,7 @@ function continueWatchingItems(mode) {
     if (!cur || e.at > cur.at) bySeries.set(e.seriesId, e);
   }
   for (const e of bySeries.values()) {
+    if (e.cwOff) continue;  // removed from Continue Watching
     if (e.watched && e.lastOfSeries) continue;  // finished the series
     if (!e.watched && !(e.dur && e.pos >= vodMinResume(e.dur)))
       continue;  // barely started
@@ -620,13 +644,23 @@ function continueWatchingItems(mode) {
   return out;
 }
 // Keeps VOD_PROGRESS_MAX entries. Watched entries go first (the oldest first),
-// so that Continue Watching keeps its titles. The entries that start with
-// `keepPrefix` (the series that you mark) stay.
+// so that Continue Watching keeps its titles. The newest entry of a series
+// tells which episode is next, thus it does not go first. The entries that
+// start with `keepPrefix` (the series that you mark) stay.
 function pruneVodProgress(keepPrefix) {
   const all = Object.keys(vodProgress);
   const over = all.length - VOD_PROGRESS_MAX;
   if (over <= 0) return;
-  const w = k => (vodProgress[k].watched ? 0 : 1);
+  const newest = new Map();  // series -> the key of its newest entry
+  for (const k of all) {
+    const e = vodProgress[k];
+    if (e.kind !== 'episode') continue;
+    const s = k.slice(0, k.lastIndexOf(':'));
+    const n = newest.get(s);
+    if (!n || (e.at || 0) > (vodProgress[n].at || 0)) newest.set(s, k);
+  }
+  const last = new Set(newest.values());
+  const w = k => (vodProgress[k].watched && !last.has(k) ? 0 : 1);
   const byAge = (a, b) =>
       w(a) - w(b) || (vodProgress[a].at || 0) - (vodProgress[b].at || 0);
   const kept = keepPrefix ? all.filter(k => k.startsWith(keepPrefix)) : [];
@@ -866,6 +900,8 @@ async function openVodList(list, catId, query = '') {
   document.getElementById('vodDetails').style.display = 'none';
   const si = document.getElementById('vodSearchInput');
   si.value = query;
+  // With no query, the keys go to the list, not to the search box
+  if (!query && document.activeElement === si) si.blur();
   if (vodNav.zone !== 'cats') vodNav.zone = 'content';
   renderVodCats();
   if (list === 'home') {
@@ -1318,7 +1354,9 @@ async function getSeriesInfo(item) {
   for (const k of keys) {
     const list = Array.isArray(eps) ? eps[k] : eps[k];
     if (!Array.isArray(list) || !list.length) continue;
-    const num = parseInt(k) || parseInt(list[0].season) || 0;
+    // The keys of an array are positions, not season numbers
+    const own = parseInt(list[0].season);
+    const num = Array.isArray(eps) && own >= 0 ? own : parseInt(k) || own || 0;
     const episodes =
         list.map(e => ({
                    id: String(e.id),
@@ -1349,7 +1387,8 @@ async function getSeriesInfo(item) {
     episodeCount: seasons.reduce((n, s) => n + s.episodes.length, 0)
   };
   Object.assign(info, providerExtras(i));
-  seriesInfoCache.set(item.id, info);
+  // An empty answer does not stay
+  if (seasons.length) seriesInfoCache.set(item.id, info);
   return info;
 }
 async function openVodItem(item) {
@@ -1377,6 +1416,10 @@ async function openVodItem(item) {
               info.seasons[si].episodes.findIndex(e => e.id === last.epId);
           if (ei >= 0) vodNav.epIdx = ei;
         }
+      } else {
+        // A new series opens at the season that Play starts, not at Specials
+        const t = seriesPlayTarget(item, info);
+        if (t) vodNav.season = t.si;
       }
     }
     renderVodDetails();
@@ -1411,7 +1454,8 @@ function closeVodDetails() {
 }
 // Which episode "Play" should start for a series: resume the last one if
 // unfinished, else the episode after the last one watched, else the first
-// unwatched, else S1 E1
+// unwatched, else S1 E1. Season 0 (Specials) comes after the other seasons in
+// the search for the first unwatched episode.
 function seriesPlayTarget(item, info) {
   const last = lastEpisodeEntry(item.id);
   if (last) {
@@ -1427,12 +1471,15 @@ function seriesPlayTarget(item, info) {
       break;  // finished the last episode: fall through to first unwatched
     }
   }
-  for (let si = 0; si < info.seasons.length; si++)
+  const order = info.seasons.map((_, si) => si);
+  const scan = order.filter(si => info.seasons[si].num > 0)
+                   .concat(order.filter(si => !(info.seasons[si].num > 0)));
+  for (const si of scan)
     for (let ei = 0; ei < info.seasons[si].episodes.length; ei++) {
       const p = episodeProgress(item.id, info.seasons[si].episodes[ei].id);
       if (!p || !p.watched) return {si, ei, resume: false};
     }
-  return info.seasons.length ? {si: 0, ei: 0, resume: false} : null;
+  return scan.length ? {si: scan[0], ei: 0, resume: false} : null;
 }
 function vodDetailButtons() {
   const d = vodNav.detail;
@@ -1492,8 +1539,9 @@ function vodDetailButtons() {
       renderVodDetails();
     }
   });
+  const lastEp = item.kind === 'movie' ? null : lastEpisodeEntry(item.id);
   const hasProgress = item.kind === 'movie' ? !!movieProgress(item) :
-                                              !!lastEpisodeEntry(item.id);
+                                              !!lastEp && !lastEp.cwOff;
   if (hasProgress)
     btns.push({
       id: 'remove',
@@ -1566,11 +1614,21 @@ function vodDetailButtons() {
                 setSeasonWatched(item, s, info.seasons, !allDone);
               vodKeepDetailBtn('all');
               renderVodDetails();
+              // The limit of entries can remove the oldest marks of a very
+              // long series
+              let kept = 0;
+              for (const id of seriesEpisodeIds(info.seasons)) {
+                const p = episodeProgress(item.id, id);
+                if (p && p.watched) kept++;
+              }
+              const all = allDone || kept >= info.episodeCount;
               showEPGToast(
-                  `${item.name}: all episodes marked ${
-                      allDone ? 'unwatched' : 'watched'}`,
+                  all ? `${item.name}: all episodes marked ${
+                            allDone ? 'unwatched' : 'watched'}` :
+                        `${item.name}: the app keeps the marks of ${kept} of ${
+                            info.episodeCount} episodes only`,
                   'success', 'Watched');
-              hideEPGToast(2000);
+              hideEPGToast(all ? 2000 : 5000);
             });
       }
     });

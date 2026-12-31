@@ -40,6 +40,30 @@ function validateCurrentGroup() {
     renderGroupsList();
   }
 }
+// ----- Refresh of the channel list while the app stays open -----
+// The loaders refresh a list from the cache 1 time. A TV can keep the app open
+// for days, thus this timer also examines the age of the list. It waits while
+// the player or a menu is open (a new list with other URLs starts the stream
+// again), and for 30 min after an attempt that failed.
+const PLAYLIST_RETRY_MS = 30 * 60000;
+let _playlistAutoKey = '', _playlistAutoAt = 0;  // the last attempt
+function playlistRefreshTick() {
+  const key = _activePlaylistKey, now = Date.now();
+  if (document.hidden || !key || key === 'm:demo' || isLoading ||
+      _playlistRefreshing === key)
+    return;
+  if (_playlistCacheAt && now - _playlistCacheAt < PLAYLIST_CACHE_MAX_AGE_MS)
+    return;
+  if (playerActive() || settingsOpen || versionsOpen || ssOpen || catsOpen)
+    return;
+  if (_playlistAutoKey === key && now - _playlistAutoAt < PLAYLIST_RETRY_MS)
+    return;
+  _playlistAutoKey = key;
+  _playlistAutoAt = now;
+  refreshPlaylistInBackground(false);
+}
+setInterval(() => playlistRefreshTick(), 60000);
+
 // First channel after a playlist loads: the last one watched (if enabled and
 // still present), else the first row
 function selectInitialChannel() {

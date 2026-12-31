@@ -45,6 +45,13 @@ operates at load time must use only functions from the same file or from a
 previous file in the list. A function from a subsequent file is not available
 at that time, and the app stops at start-up.
 
+## Unit tests
+
+`node unit/run.js` runs each file `unit/*.test.js`. These tests need only
+Node.js. They load the app scripts with a stub of the page. Thus, they examine
+the functions of the app, but not the layout or the video. To run the tests
+with a different copy of the app, set `APP_DIR` to its directory.
+
 ## Mock server
 
 `mock_server.py` sends the files of `../IPTVUltra` at `/`, and a mock

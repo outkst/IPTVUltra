@@ -129,6 +129,7 @@ function clearChannelListCaches() {
   _altIndex = null;
 }
 function buildChannelIndexMap() {
+  const oldIndex = channelIndexMap;
   clearChannelListCaches();
   channelIndexMap = new Map();
   for (let i = 0; i < channels.length; i++) {
@@ -145,6 +146,52 @@ function buildChannelIndexMap() {
   }
   _searchCache = {query: null, result: null};
   buildEventProgs();
+  favoritesFollowUrls(oldIndex);
+}
+/**
+ * Moves each URL favorite whose URL is not in the new list to the same channel
+ * in the new list (M3U: a provider can change the token, the password, or the
+ * host in its URLs). The same channel is the only channel with the same group
+ * and name in each list. If its name is not in the new list, it is the only
+ * new name with the same group and tvg-id (versions can share a tvg-id). In
+ * all other cases, the favorite stays as it is.
+ * @param {!Map<!Object, number>} oldIndex The channels of the previous list.
+ */
+function favoritesFollowUrls(oldIndex) {
+  if (!_activePlaylistKey || !oldIndex.size) return;
+  const lost = new Set();  // URLs
+  for (const id of favoriteIds)
+    if (String(id).startsWith('u:') && chanIndexByFavId(id) < 0)
+      lost.add(id.slice(2));
+  if (!lost.size) return;
+  const nameKey = c => `${c.group}\n${c.name}`;
+  const oldUrls = new Set(), was = new Map(), oldNames = new Map();
+  for (const ch of oldIndex.keys()) {
+    oldUrls.add(ch.url);
+    oldNames.set(nameKey(ch), (oldNames.get(nameKey(ch)) || 0) + 1);
+    if (lost.has(ch.url) && !was.has(ch.url)) was.set(ch.url, ch);
+  }
+  if (!was.size) return;
+  const added = channels.filter(c => c.url && !oldUrls.has(c.url));
+  let n = 0;
+  const ids = [...favoriteIds].map(id => {
+    const o = String(id).startsWith('u:') ? was.get(id.slice(2)) : null;
+    if (!o) return id;
+    if (oldNames.get(nameKey(o)) !== 1) return id;
+    let hits = added.filter(c => c.group === o.group && c.name === o.name);
+    if (!hits.length && o.tvgId && !o.tvgIdFromName)
+      hits = added.filter(
+          c => c.group === o.group && c.tvgId === o.tvgId &&
+              !oldNames.has(nameKey(c)));
+    if (hits.length !== 1) return id;
+    n++;
+    return favIdOf(hits[0], channelIndexMap.get(hits[0]));
+  });
+  if (!n) return;
+  favoriteIds = new Set(ids);
+  getPlaylistState(_activePlaylistKey).favs = [...favoriteIds];
+  savePlaylistState();
+  diagLog(`Favorites: ${n} moved to the new URLs of their channels`);
 }
 function chDisplayNum(ch, idx) {
   return ch && ch.num > 0 ? ch.num : idx + 1;
@@ -424,7 +471,7 @@ function buildEventProgs() {
       }
       if (u) _untimedEvents.set(ch, u);
     }
-    if (ev && ch.tvgId) {
+    if (ev) {
       const progs = [{
         start: ev.start,
         stop: ev.stop,
@@ -433,7 +480,8 @@ function buildEventProgs() {
         fromName: true
       }];
       _eventProgs.set(ch, progs);
-      if (!_eventProgsById.has(ch.tvgId)) _eventProgsById.set(ch.tvgId, progs);
+      if (ch.tvgId && !_eventProgsById.has(ch.tvgId))
+        _eventProgsById.set(ch.tvgId, progs);
     }
   }
 }
@@ -667,20 +715,32 @@ function normChannelName(name) {
 function altIsEvent(ch) {
   return _RE_UT_GROUP.test(ch.group || '') || !!eventOf(ch);
 }
+// Small letters and digits that providers use as a decoration ("ᵁᴴᴰ", "ʀᴀᴡ"),
+// and the variation selectors of emojis
+const _RE_ALT_DECOR =
+    /[\u00aa\u00b2\u00b3\u00b9\u00ba\u0250-\u0258\u025a-\u02ff\u1d00-\u1dbf\u2070-\u209f\u2c7d\ufe0e\ufe0f]+/g;
+// A quality tag, also with a plus sign ("HD+")
+const _RE_ALT_TAGS = new RegExp(_RE_NAME_TAGS.source + '\\+*(?!\\d)', 'g');
+// A frame rate or the letter of a source in brackets: "(60fps)", "(D)". "(E)"
+// and "(W)" can be East and West, thus they stay.
+const _RE_ALT_SOURCE = /[([](?:\d{2,3} ?fps|[a-df-vx-z])[)\]]/g;
+const _RE_ALT_SEP = /[^\p{L}\p{M}\p{N}]+/gu;
 /**
- * The name key for the versions of a channel. For an event channel, the key
- * keeps the text in brackets (the event date, a label such as "Prelims", the
- * event number), because 2 events can have the same title.
+ * The name key for the versions of a channel. The key keeps each part that can
+ * tell 2 channels apart: the plus sign ("ESPN+"), the text in brackets ("FOX
+ * (WPGH)", the date or the number of an event), and the letters of all
+ * alphabets. normChannelName ignores these parts.
  * @param {!Object} ch The channel.
  * @return {string}
  */
 function altNameKey(ch) {
-  if (!altIsEvent(ch)) return normChannelName(ch.name);
-  const k = String(ch.name || '')
-                .toLowerCase()
-                .replace(_RE_NAME_TAGS, ' ')
-                .replace(_RE_NON_ALNUM, '');
-  return k ? 'ev:' + k : '';
+  const event = altIsEvent(ch);
+  let k = String(ch.name || '').toLowerCase();
+  if (!event) k = k.replace(/⁺/g, '+');
+  k = k.replace(_RE_ALT_DECOR, ' ').replace(_RE_ALT_TAGS, ' ');
+  if (!event) k = k.replace(_RE_ALT_SOURCE, ' ').replace(/\+/g, 'plus');
+  k = k.replace(_RE_ALT_SEP, '');
+  return event && k ? 'ev:' + k : k;
 }
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
