@@ -260,6 +260,24 @@ test/                  # End-to-end tests and a mock provider
 The code obeys the Google style guides. The settings of the formatters are in
 `.clang-format`, `.prettierrc.json`, and `.style.yapf`.
 
+## Changes to Shaka Player
+
+`shaka-player.compiled.js` is Shaka Player v5.3.2 with 2 changes. With them, a
+live channel starts with 1 segment download. If you replace the file with a new
+version, make the changes again, or the channels start slower.
+`test/unit/shaka-changes.test.js` examines the file.
+
+1. **The segment of the codec check** (function `fI`): Shaka Player downloads
+   1 segment to find the codecs. It used a segment in the middle of the
+   playlist, and then it started with the third segment from the end. Now it
+   uses the third segment from the end for the two tasks:
+   `Math.trunc((b.length-1)/2)` is `Math.max(0,b.length-3)`.
+2. **The quality after the codec check** (function `ij`): after the check, the
+   type of that quality was `video/mp2t`, and the type of the other qualities
+   was still `video/mp4` (a guess). Shaka Player then left the quality and
+   downloaded the segment again in a different one. Now a different type is not
+   important when only 1 of the 2 playlists is loaded.
+
 ## License
 
 IPTV Ultra uses the GNU General Public License, version 3.0. For the full

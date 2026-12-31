@@ -2537,6 +2537,7 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
       setTimeout(() => refreshPlaylistInBackground(false), 2500);
       return;
     }
+    preloadEngineScript();  // during the download
 
     // 1. Authenticate (only on a fresh load; a cached list is trusted until the
     // background refresh)
@@ -2711,12 +2712,13 @@ function applyXtreamChannels(
   perfMark('guide-rendered');
   statusArea.innerText = `✅ ${channels.length.toLocaleString()} channels`;
   const key = _activePlaylistKey;  // a different playlist can open meanwhile
-  if (channels.length)
-    setTimeout(() => {
-      // In Movies or Series, setVodMode('live') starts the channel
-      if (_activePlaylistKey === key && vodMode === 'live')
-        selectInitialChannel();
-    }, 500);
+  // The first channel starts when the guide is on the screen
+  afterPaint(() => {
+    preloadEngineScript();
+    // In Movies or Series, setVodMode('live') starts the channel
+    if (channels.length && _activePlaylistKey === key && vodMode === 'live')
+      selectInitialChannel();
+  });
   // EPG is fetched lazily per visible row (see "Xtream lazy EPG"): cached
   // entries first, then favorites in the background
   startEpgTick();

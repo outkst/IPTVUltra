@@ -25,17 +25,42 @@ class Net {
   registerResponseFilter(f) { this.onResponse = f; }
 }
 Net.RequestType = {MANIFEST: 0, SEGMENT: 1};
-var loads = [], texts = [], audios = [];
+Net.PluginPriority = {APPLICATION: 3};
+Net.schemes = {};
+Net.registerScheme = (scheme, plugin) => Net.schemes[scheme] = plugin;
+class Operation {
+  constructor(promise, onAbort) { this.promise = promise; this.end = onAbort; }
+  async abort() { this.end(); }
+  static failed(e) {
+    const op = new Operation(Promise.reject(e), () => {});
+    op.promise.catch(() => {});
+    return op;
+  }
+}
+// The requests with no answer: {uri, aborted}
+var requests = [];
+const send = (uri) => {
+  const r = {uri, aborted: false};
+  requests.push(r);
+  return new Operation(new Promise(() => {}), () => r.aborted = true);
+};
+var loads = [], texts = [], audios = [], stats = {}, holdLoad = false;
 var shaka = {
   polyfill: {installAll() {}},
-  util: {Error: ShakaError, StringUtils:
+  util: {Error: ShakaError, AbortableOperation: Operation, StringUtils:
       {fromUTF8: (d) => d, toUTF8: (d) => d}},
   text: {NativeTextDisplayer: class { setTextVisibility() {} }},
-  net: {NetworkingEngine: Net},
+  net: {NetworkingEngine: Net,
+      HttpFetchPlugin: {isSupported: () => true, parse: send}},
   Player: class {
     constructor() { this.on = {}; this.net = new Net(); this.media = null; }
     static isBrowserSupported() { return true; }
-    configure() {}
+    configure(c) { this.config = c; }
+    getConfiguration() {
+      return {abr: Object.assign({defaultBandwidthEstimate: 1e6},
+          this.config.abr), streaming: {bufferingGoal: 1}};
+    }
+    getStats() { return stats; }
     addEventListener(t, f) { (this.on[t] = this.on[t] || []).push(f); }
     fire(t, detail) { (this.on[t] || []).forEach(f => f({detail})); }
     getNetworkingEngine() { return this.net; }
@@ -43,6 +68,7 @@ var shaka = {
     async attach(v) { this.media = v; }
     async load(url, start) {
       loads.push({url, start});
+      if (holdLoad) await Net.schemes.http(url).promise;
       texts.forEach(t => t.active = false);
       audios.forEach((t, i) => t.active = i === 0);
       Object.assign(this.media, {readyState: 4, currentTime: start || 0,
@@ -433,5 +459,108 @@ test(
       await app.run('avSyncRestore()');
       assert.deepStrictEqual([tv.avSync, tv.avSyncSpeaker], ['on', '7']);
     });
+
+test(
+    'a channel change stops the request of the channel that starts',
+    async () => {
+      const app = await setup();
+      app.run('settings.bestVersion = false; holdLoad = true');
+      app.run('selectChannel(0)');
+      await app.flush();
+      assert.strictEqual(app.run('requests.length'), 1);
+      assert.strictEqual(app.run('requests[0].aborted'), false);
+      app.run('holdLoad = false; selectChannel(1)');
+      await app.flush();
+      assert.strictEqual(app.run('requests[0].aborted'), true);
+      // The failed load of the first channel is not an error of the second one
+      assert.strictEqual(app.run('_hlsBroken.size'), 0);
+      await app.tick(400);  // QUICK_ZAP_MS
+      await app.flush();
+      assert.strictEqual(
+          app.run('loads[loads.length - 1].url'), 'http://p/live/u/p/2.m3u8');
+      assert.strictEqual(app.run('liveEngineName()'), 'Shaka Player');
+      assert.strictEqual(app.run('_shakaStopping'), null);
+      assert.strictEqual(app.run('_shakaRequests.size'), 0);
+    });
+
+test('Shaka Player starts with the last measured speed', async () => {
+  const app = await setup();
+  app.run('selectChannel(0)');
+  await app.flush();
+  const speed = (bps) => {
+    app.run(`stats = {estimatedBandwidth: ${bps}}; noteShakaSpeed(_shakaPlayer)`);
+    return app.run('_shakaSpeed');
+  };
+  assert.strictEqual(speed('NaN'), 0);
+  assert.strictEqual(speed(1e6), 0);  // the start value, not a measurement
+  assert.strictEqual(speed(4e7), 4e7);
+  assert.strictEqual(speed(4.1e7), 4e7);  // a small change
+  assert.strictEqual(speed(2e7), 2e7);
+  assert.strictEqual(
+      app.run('shakaConfig(300).abr.defaultBandwidthEstimate'), 2e7);
+  assert.strictEqual(
+      app.run('shakaConfig(300).streaming.inaccurateManifestTolerance'), 0);
+  assert.strictEqual(
+      app.run('shakaConfig(300, true).streaming.inaccurateManifestTolerance'),
+      2);
+});
+
+test('the best version is the same with and without the index', async () => {
+  const app = await setup();
+  const same = app.run(`(() => {
+    const tags = ['HD', 'FHD', '4K', 'SD', ''], sizes = [480, 720, 1080, 2160];
+    let n = 7;
+    const rnd = (k) => ((n = (n * 48271) % 2147483647) >> 8) % k;
+    channels = [];
+    for (let i = 0; i < 600; i++)
+      channels.push({name: ('Channel ' + rnd(90) + ' ' + tags[rnd(5)]).trim(),
+        url: 'http://p/live/u/p/' + i + '.m3u8', streamId: i,
+        tvgId: rnd(3) ? 'id' + rnd(90) : '',
+        group: rnd(9) ? 'News' : 'PPV EVENTS'});
+    _activePlaylistKey = 'x:test';
+    buildChannelIndexMap();
+    for (let i = 0; i < 200; i++)
+      _streamTech['x:test|s:' + rnd(600)] =
+          {w: 1, h: sizes[rnd(4)], fps: rnd(2) ? 50 : 25, at: 1};
+    const quick = channels.map((c, i) => {
+      _altIndex = null;
+      _altSources.clear();
+      return betterMeasuredVersion(i);
+    });
+    alternateSources(0);
+    const full = channels.map((c, i) => betterMeasuredVersion(i));
+    return [quick.join() === full.join(), quick.some((i) => i >= 0)];
+  })()`);
+  assert.deepStrictEqual([...same], [true, true]);
+});
+
+test('a channel number that cannot be longer tunes after 0.7 s', async () => {
+  const app = await setup();
+  const longer = (nums, digits) => app.run(`(() => {
+    _chanByNum = new Map(${JSON.stringify(nums)}.map((n) => [n, 0]));
+    return longerChannelNumber('${digits}');
+  })()`);
+  assert.strictEqual(longer([5, 52, 530], '5'), true);
+  assert.strictEqual(longer([5, 52, 530], '52'), false);
+  assert.strictEqual(longer([5, 52, 530], '053'), true);
+  assert.strictEqual(longer([5, 52, 530], '0'), true);
+  assert.strictEqual(longer([5, 52, 530], '9'), false);
+  // All digits of an incorrect number go into 1 number
+  app.run(`_chanByNum = new Map([[99, 0], [999, 1]]);
+      mainApp.style.display = 'flex'; var got = [];
+      selectChannel = (i) => got.push(i);
+      digitEntryAllowed = () => true`);
+  for (let k = 0; k < 5; k++) {
+    app.run('onDigitKey(9)');
+    await app.tick(300);
+  }
+  await app.tick(3000);
+  assert.strictEqual(app.run('got.join()'), '');
+  for (let k = 0; k < 3; k++) app.run('onDigitKey(9)');
+  await app.tick(600);
+  assert.strictEqual(app.run('got.join()'), '');
+  await app.tick(200);
+  assert.strictEqual(app.run('got.join()'), '1');
+});
 
 runTests();

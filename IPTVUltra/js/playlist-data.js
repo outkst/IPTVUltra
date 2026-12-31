@@ -779,10 +779,11 @@ function applyM3UChannels(parsed, url, epgUrl, fromCache) {
   statusArea.innerText = `✅ ${channels.length.toLocaleString()} channels`;
   // The timers do nothing when a different playlist opened meanwhile
   const key = _activePlaylistKey;
-  if (channels.length)
-    setTimeout(() => {
-      if (_activePlaylistKey === key) selectInitialChannel();
-    }, 500);
+  // The first channel starts when the list is on the screen
+  afterPaint(() => {
+    preloadEngineScript();
+    if (channels.length && _activePlaylistKey === key) selectInitialChannel();
+  });
   // Start EPG load in background after playlist is ready
   setTimeout(() => {
     if (_activePlaylistKey !== key) return;
@@ -817,6 +818,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
       setTimeout(() => refreshPlaylistInBackground(false), 2500);
       return;
     }
+    preloadEngineScript();  // during the download
     let content = await netFetch(url, NET_DOWNLOAD_MS, (r, kick) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return netText(r, kick);

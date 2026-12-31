@@ -268,6 +268,22 @@ function perfMark(label) {
 perfMark('script-start');
 
 /**
+ * Runs a function after the browser painted the current state of the page. A
+ * hidden page gets no animation frames, thus a timer also starts the function.
+ * @param {function()} fn The function.
+ */
+function afterPaint(fn) {
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
+  requestAnimationFrame(() => setTimeout(go, 0));
+  setTimeout(go, 500);
+}
+
+/**
  * Gives a copy of a string that has no reference to a larger string. In V8, a
  * substring of 13 characters or more can keep its full source string in
  * memory. A parser of a large download must use this function for each string
