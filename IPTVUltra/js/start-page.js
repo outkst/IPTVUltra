@@ -54,22 +54,60 @@ function addPlaylist(url, name, epgUrl) {
   updateFocusableElements();
   focusElement(0);
 }
+/**
+ * Removes the data that the app can get again for playlists that you deleted:
+ * the last M3U URL and the last playlist (their text can have a password), the
+ * recent, last, and previous channels and the measured quality (their URLs can
+ * have a password), the channel list, and the guide data. The favorites and the
+ * settings of the playlists stay.
+ * @param {!Array<!Object>} removed The deleted playlists.
+ */
+function forgetPlaylists(removed) {
+  const inUse = new Set(savedPlaylists.map(playlistKeyOf));
+  const keys = removed.map(playlistKeyOf).filter(k => !inUse.has(k));
+  try {
+    const lastUrl = localStorage.getItem('last_m3u_url');
+    if (lastUrl && (!savedPlaylists.length || keys.includes('m:' + lastUrl)))
+      localStorage.removeItem('last_m3u_url');
+    if (keys.includes(localStorage.getItem(LAST_PLAYLIST_KEY)))
+      localStorage.removeItem(LAST_PLAYLIST_KEY);
+  } catch (_) { /* storage unavailable */
+  }
+  if (!keys.length) return;
+  for (const k of keys) {
+    const ps = playlistState[k];
+    if (!ps) continue;
+    delete ps.recent;
+    delete ps.lastChannel;
+    delete ps.prevChannel;
+  }
+  savePlaylistState();
+  for (const t in _streamTech)
+    if (keys.some(k => t.startsWith(k + '|'))) delete _streamTech[t];
+  saveJson(STREAM_TECH_KEY, _streamTech);
+  if (typeof IDBKeyRange === 'undefined') return;
+  cacheDeleteKeys('playlists', keys.concat(keys.map(k => 'xmltv|' + k)));
+  cacheDeleteKeys(
+      'epg', keys.map(k => IDBKeyRange.bound(k + '|', k + '|\uffff')));
+}
 function removePlaylist(idx) {
-  savedPlaylists.splice(idx, 1);
+  const removed = savedPlaylists.splice(idx, 1);
   if (selectedPlaylistId === idx) {
     selectedPlaylistId = null;
     setLoadSelectedButtonEnabled(false);
   } else if (selectedPlaylistId !== null && selectedPlaylistId > idx) {
     selectedPlaylistId--;  // the selected item moved up by 1
   }
-  savePlaylistsToStorage();  // also renders the list
+  // The call also renders the list
+  if (savePlaylistsToStorage()) forgetPlaylists(removed);
   updateFocusableElements();
   focusElement(0);
 }
 function clearAllPlaylists() {
+  const removed = savedPlaylists;
   savedPlaylists = [];
   selectedPlaylistId = null;
-  savePlaylistsToStorage();
+  if (savePlaylistsToStorage()) forgetPlaylists(removed);
   setLoadSelectedButtonEnabled(false);
   updateFocusableElements();
   focusElement(0);

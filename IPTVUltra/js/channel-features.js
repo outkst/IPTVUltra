@@ -129,6 +129,7 @@ function clearChannelListCaches() {
   _altIndex = null;
 }
 function buildChannelIndexMap() {
+  const oldIndex = channelIndexMap;
   clearChannelListCaches();
   channelIndexMap = new Map();
   for (let i = 0; i < channels.length; i++) {
@@ -145,6 +146,105 @@ function buildChannelIndexMap() {
   }
   _searchCache = {query: null, result: null};
   buildEventProgs();
+  savedChannelsFollowUrls(oldIndex);
+}
+/**
+ * Moves the saved data of each channel whose URL is not in the new list to the
+ * same channel in the new list (M3U: a provider can change the token, the
+ * password, or the host in its URLs). This data is the favorites, the recent,
+ * last, and previous channels, and the measured quality.
+ * @param {!Map<!Object, number>} oldIndex The channels of the previous list.
+ */
+function savedChannelsFollowUrls(oldIndex) {
+  if (!_activePlaylistKey || !oldIndex.size) return;
+  const ps = getPlaylistState(_activePlaylistKey);
+  const refs = (ps.recent || [])
+                   .concat(ps.lastChannel || [])
+                   .concat(ps.prevChannel || []);
+  const techPre = _activePlaylistKey + '|u:';
+  const lost = new Set();  // URLs
+  for (const id of favoriteIds)
+    if (String(id).startsWith('u:') && chanIndexByFavId(id) < 0)
+      lost.add(id.slice(2));
+  for (const r of refs)
+    if (r.url && !_chanByUrl.has(r.url)) lost.add(r.url);
+  for (const k in _streamTech)
+    if (k.startsWith(techPre) && !_chanByUrl.has(k.slice(techPre.length)))
+      lost.add(k.slice(techPre.length));
+  const moved = channelsWithNewUrl(oldIndex, lost);
+  if (!moved.size) return;
+  let n = 0;
+  const ids = [...favoriteIds].map(id => {
+    const c =
+        String(id).startsWith('u:') ? moved.get(String(id).slice(2)) : null;
+    if (!c) return id;
+    n++;
+    return favIdOf(c, channelIndexMap.get(c));
+  });
+  if (n) {
+    favoriteIds = new Set(ids);
+    ps.favs = [...favoriteIds];
+    diagLog(`Favorites: ${n} moved to the new URLs of their channels`);
+  }
+  for (const r of refs)
+    if (moved.has(r.url)) Object.assign(r, savedChannelRef(moved.get(r.url)));
+  savePlaylistState();
+  // The sequence of the keys stays: noteCurrentStreamTech removes the first one
+  const tech = Object.entries(_streamTech);
+  let techMoved = false;
+  for (const e of tech) {
+    const c =
+        e[0].startsWith(techPre) ? moved.get(e[0].slice(techPre.length)) : null;
+    if (!c) continue;
+    e[0] = _activePlaylistKey + '|' + favIdOf(c, channelIndexMap.get(c));
+    techMoved = true;
+  }
+  if (!techMoved) return;
+  for (const k in _streamTech) delete _streamTech[k];
+  for (const [k, v] of tech) _streamTech[k] = v;
+  saveJson(STREAM_TECH_KEY, _streamTech);
+}
+/**
+ * Finds the channels of the previous list that have a new URL. The same channel
+ * is the only channel with the same group and name in each list. If its name is
+ * not in the new list, it is the only new name with the same group and tvg-id
+ * (versions can share a tvg-id). In all other cases, the result does not have
+ * the URL.
+ * @param {!Map<!Object, number>} oldIndex The channels of the previous list.
+ * @param {!Set<string>} lost URLs that are not in the new list.
+ * @return {!Map<string, !Object>} Previous URL -> channel of the new list.
+ */
+function channelsWithNewUrl(oldIndex, lost) {
+  const out = new Map(), was = new Map();
+  if (lost.size)
+    for (const ch of oldIndex.keys())
+      if (lost.has(ch.url) && !was.has(ch.url)) was.set(ch.url, ch);
+  if (!was.size) return out;
+  const nameKey = c => `${c.group}\n${c.name}`;
+  const oldUrls = new Set(), oldNames = new Map();
+  for (const ch of oldIndex.keys()) {
+    const k = nameKey(ch);
+    oldUrls.add(ch.url);
+    oldNames.set(k, (oldNames.get(k) || 0) + 1);
+  }
+  // Key -> the only new channel with this key, or null for 2 or more channels
+  const byName = new Map(), byId = new Map();
+  const add = (m, k, c) => m.set(k, m.has(k) ? null : c);
+  for (const c of channels) {
+    if (!c.url || oldUrls.has(c.url)) continue;
+    const k = nameKey(c);
+    add(byName, k, c);
+    if (c.tvgId && !oldNames.has(k)) add(byId, `${c.group}\n${c.tvgId}`, c);
+  }
+  for (const [url, o] of was) {
+    const k = nameKey(o);
+    if (oldNames.get(k) !== 1) continue;
+    const c = byName.has(k)         ? byName.get(k) :
+        o.tvgId && !o.tvgIdFromName ? byId.get(`${o.group}\n${o.tvgId}`) :
+                                      null;
+    if (c) out.set(url, c);
+  }
+  return out;
 }
 function chDisplayNum(ch, idx) {
   return ch && ch.num > 0 ? ch.num : idx + 1;
@@ -424,7 +524,7 @@ function buildEventProgs() {
       }
       if (u) _untimedEvents.set(ch, u);
     }
-    if (ev && ch.tvgId) {
+    if (ev) {
       const progs = [{
         start: ev.start,
         stop: ev.stop,
@@ -433,7 +533,8 @@ function buildEventProgs() {
         fromName: true
       }];
       _eventProgs.set(ch, progs);
-      if (!_eventProgsById.has(ch.tvgId)) _eventProgsById.set(ch.tvgId, progs);
+      if (ch.tvgId && !_eventProgsById.has(ch.tvgId))
+        _eventProgsById.set(ch.tvgId, progs);
     }
   }
 }
@@ -667,20 +768,54 @@ function normChannelName(name) {
 function altIsEvent(ch) {
   return _RE_UT_GROUP.test(ch.group || '') || !!eventOf(ch);
 }
+// Small letters and digits that providers use as a decoration ("ᵁᴴᴰ", "ʀᴀᴡ"),
+// and the variation selectors of emojis
+const _RE_ALT_DECOR =
+    /[\u00aa\u00b2\u00b3\u00b9\u00ba\u0250-\u0258\u025a-\u02ff\u1d00-\u1dbf\u2070-\u209f\u2c7d\ua730\ua731\ufe0e\ufe0f]+/g;
+// A quality tag, also with a plus sign ("HD+")
+const _RE_ALT_TAGS = new RegExp(_RE_NAME_TAGS.source + '\\+*(?!\\d)', 'g');
+// Brackets that have only words about the quality: "(1080i)", "[FHD 60fps]",
+// "(Backup 2)"
+const _RE_ALT_QUALITY =
+    /[([](?:[\s/|,+-]*(?:(?:full[ -]?|u|f)?hd|sd|hq|lq|hdr(?:10)?|[48]k|hevc|h\.?26[45]|(?:8|10)[ -]?bit|raw|vip|backup(?: ?\d+)?|\d{3,4}[pi](?:\d{2,3})?|\d{2,3} ?fps)(?![\p{L}\p{N}]))+[\s/|,+-]*[)\]]/gu;
+// The letter of a source in brackets: "(D)". "(E)" and "(W)" can be East and
+// West, thus they stay. "[Not 24/7]" and "[Geo-blocked]" are notes of public
+// M3U lists.
+const _RE_ALT_SOURCE = /[([](?:[a-df-vx-z]|not 24\/7|geo-?blocked)[)\]]/g;
+const _RE_ALT_SEP = /[^\p{L}\p{M}\p{N}]+/gu;
 /**
- * The name key for the versions of a channel. For an event channel, the key
- * keeps the text in brackets (the event date, a label such as "Prelims", the
- * event number), because 2 events can have the same title.
+ * The name key for the versions of a channel. The key keeps each part that can
+ * tell 2 channels apart: the plus sign ("ESPN+"), the text in brackets ("FOX
+ * (WPGH)", the date or the number of an event), and the letters of all
+ * alphabets. normChannelName ignores these parts.
  * @param {!Object} ch The channel.
  * @return {string}
  */
 function altNameKey(ch) {
-  if (!altIsEvent(ch)) return normChannelName(ch.name);
+  if (!altIsEvent(ch)) return channelNameKey(ch.name);
   const k = String(ch.name || '')
                 .toLowerCase()
-                .replace(_RE_NAME_TAGS, ' ')
-                .replace(_RE_NON_ALNUM, '');
-  return k ? 'ev:' + k : '';
+                .replace(_RE_ALT_DECOR, ' ')
+                .replace(_RE_ALT_TAGS, ' ')
+                .replace(_RE_ALT_SEP, '');
+  return k && 'ev:' + k;
+}
+/**
+ * The key of altNameKey for a name that is not an event. The guide data by name
+ * (applyEpgNameFallback) uses it too.
+ * @param {string} name The name of a channel.
+ * @return {string}
+ */
+function channelNameKey(name) {
+  return String(name || '')
+      .toLowerCase()
+      .replace(/⁺/g, '+')
+      .replace(_RE_ALT_DECOR, ' ')
+      .replace(_RE_ALT_QUALITY, ' ')
+      .replace(_RE_ALT_TAGS, ' ')
+      .replace(_RE_ALT_SOURCE, ' ')
+      .replace(/\+/g, 'plus')
+      .replace(_RE_ALT_SEP, '');
 }
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
@@ -779,18 +914,46 @@ const RECENT_MAX = 20;
 function noteRecentChannel(ch) {
   if (!_activePlaylistKey || !ch || !ch.url) return;
   const ps = getPlaylistState(_activePlaylistKey);
-  const list = (ps.recent || []).filter(r => r.url !== ch.url);
-  list.unshift({url: ch.url, tvgId: ch.tvgId || ''});
+  const ref = savedChannelRef(ch);
+  const list = (ps.recent || [])
+                   .filter(
+                       r => r.url !== ref.url &&
+                           (ref.sid === undefined || r.sid !== ref.sid));
+  list.unshift(ref);
   ps.recent = list.slice(0, RECENT_MAX);
+}
+/**
+ * Makes the saved form of a channel (Recent, the last and the previous
+ * channel). The URL of an Xtream channel has the password. Thus, the stream ID
+ * (`sid`) finds the channel also after a change of the password.
+ * @param {!Object} ch The channel.
+ * @return {{url: string, tvgId: string, sid: (string|undefined)}}
+ */
+function savedChannelRef(ch) {
+  const ref = {url: ch.url, tvgId: ch.tvgId || ''};
+  if (ch.streamId != null && ch.streamId !== '') ref.sid = String(ch.streamId);
+  return ref;
+}
+/**
+ * Finds a saved channel in the list: by its stream ID, else by its URL, else
+ * the first channel with its tvg-id.
+ * @param {{url: string, tvgId: string, sid: (string|undefined)}} r See
+ *     savedChannelRef.
+ * @return {number} The index, or -1.
+ */
+function savedChannelIndex(r) {
+  let i = r.sid ? chanIndexByFavId('s:' + r.sid) : -1;
+  if (i >= 0) return i;
+  i = chanIndexByUrl(r.url);
+  if (i !== undefined) return i;
+  return r.tvgId ? channels.findIndex(c => c.tvgId === r.tvgId) : -1;
 }
 function recentChannels() {
   const ps = _activePlaylistKey ? getPlaylistState(_activePlaylistKey) : null;
   const out = [];
   for (const r of (ps && ps.recent) || []) {
-    let i = chanIndexByUrl(r.url);
-    if (i === undefined && r.tvgId)
-      i = channels.findIndex(c => c.tvgId === r.tvgId);
-    if (i !== undefined && i >= 0 && channels[i] && !out.includes(channels[i]))
+    const i = savedChannelIndex(r);
+    if (i >= 0 && channels[i] && !out.includes(channels[i]))
       out.push(channels[i]);
   }
   return out;
@@ -1265,17 +1428,90 @@ function resolveEpgId(tvgId) {
   if (epgData.has(tvgId)) return tvgId;
   return epgIdMap.get(tvgId.toLowerCase()) || null;
 }
+// The channelNameKey of each <display-name> of the last XMLTV file (M3U) -> the
+// channel id. replaceChannelList uses it for a new list. The key '2:' + name
+// tells that a second channel has the same name.
+let _epgNameMap = null;
+// A country code, or the word East, in brackets. These are not here: "(West)",
+// because the name with no mark is usually the East feed, "(E)" and "(W)", and
+// the codes that are also US states ("CA", "DE").
+const _RE_REGION =
+    /[([] ?(?:east|(usa?|uk|gb|ie|au|nz|fr|es|it|pt|nl|be|ch|at|pl|se|no|dk|fi|gr|tr|ro|bg|hr|rs|cz|sk|hu|br|mx)) ?[)\]]/g;
+// The country at the end of an XMLTV id: "BBCOne.uk", "CNN.us2"
+const _RE_ID_COUNTRY = /\.(?!hd|sd|tv)([a-z]{2}|usa)\d?(?:@\w+)?$/;
+const countryCode = (c) => c === 'usa' ? 'us' : c === 'gb' ? 'uk' : c;
+/**
+ * The channelNameKey of a name with no country code and no "East" in brackets.
+ * @param {string} name The name of a channel.
+ * @return {{key: string, country: string}} `country` is '' for a name with no
+ *     country code. `key` is '' for a name with 2 different ones.
+ */
+function regionNameKey(name) {
+  let country = '', mixed = false;
+  const rest = String(name || '').toLowerCase().replace(_RE_REGION, (_, c) => {
+    if (c && country && countryCode(c) !== country) mixed = true;
+    if (c) country = countryCode(c);
+    return ' ';
+  });
+  return {key: mixed ? '' : channelNameKey(rest), country};
+}
+/**
+ * Finds the XMLTV channel of a name with a country code or "East" in brackets,
+ * when no XMLTV channel has the full name: "BBC One (UK)" ↔ "BBC One". Only 1
+ * XMLTV channel can have the name with no mark, and its id must not have a
+ * different country. If the id has no country, the playlist must not have the
+ * same name with a different country or with no country.
+ * @param {!Map<string, string>} nameMap See _epgNameMap.
+ * @param {string} name The name of a channel.
+ * @param {function(): !Map<string, string>} countries Gives the regionNameKey
+ *     of each channel in the playlist -> its country, or '*' for more than 1.
+ * @return {(string|undefined)} The XMLTV id.
+ */
+function epgIdByRegionName(nameMap, name, countries) {
+  _RE_REGION.lastIndex = 0;
+  if (!_RE_REGION.test(String(name || '').toLowerCase())) return undefined;
+  const {key, country} = regionNameKey(name);
+  const cid = key ? nameMap.get(key) : undefined;
+  if (!cid || nameMap.has('2:' + key)) return undefined;
+  if (!country) return cid;
+  const m = _RE_ID_COUNTRY.exec(cid.toLowerCase());
+  const same =
+      m ? countryCode(m[1]) === country : countries().get(key) === country;
+  return same ? cid : undefined;
+}
 // XMLTV channels whose tvg-id matches nothing get their guide data by name:
 // "BBC One HD" ↔ <display-name>BBC One</display-name>. A channel with a tvg-id
 // is aliased in epgIdMap; one without gets the XMLTV id as its tvgId (its
-// favorite key moves with it).
+// favorite key moves with it). The names must have the same channelNameKey: the
+// guide of a different channel ("ESPN" for "ESPN+") is worse than no guide.
+// epgIdByRegionName has the only exception.
 function applyEpgNameFallback(nameMap) {
   if (!nameMap || !nameMap.size || currentPlaylistType !== 'm3u') return 0;
-  let n = 0;
+  let n = 0, removed = 0;
+  let byCountry = null;  // built on first need
+  const countries = () => {
+    if (byCountry) return byCountry;
+    byCountry = new Map();
+    for (const c of channels) {
+      const {key, country} = regionNameKey(c.name);
+      const was = byCountry.get(key);
+      byCountry.set(key, was === undefined || was === country ? country : '*');
+    }
+    return byCountry;
+  };
   for (let i = 0; i < channels.length; i++) {
     const ch = channels[i];
-    if (resolveEpgId(ch.tvgId)) continue;
-    const cid = nameMap.get(normChannelName(ch.name));
+    if (!ch.tvgIdFromName && resolveEpgId(ch.tvgId)) continue;
+    const cid = nameMap.get(channelNameKey(ch.name)) ||
+        epgIdByRegionName(nameMap, ch.name, countries);
+    if (ch.tvgIdFromName) {
+      if (ch.tvgId === cid) continue;
+      // An id from an earlier XMLTV file, or from the name rule of an earlier
+      // version of the app
+      ch.tvgId = '';
+      delete ch.tvgIdFromName;
+      removed++;
+    }
     if (!cid || !epgData.has(cid)) continue;
     if (ch.tvgId)
       epgIdMap.set(ch.tvgId.toLowerCase(), cid);
@@ -1285,7 +1521,7 @@ function applyEpgNameFallback(nameMap) {
     }
     n++;
   }
-  if (n)
+  if (n || removed)
     buildChannelIndexMap();  // search cache and EPG lookups follow the new
                              // tvgIds
   return n;
@@ -1318,7 +1554,13 @@ const EPG_M3U_MAX_BYTES = 200 * 1048576;
 const EPG_M3U_MAX_PROGS = 150000;
 // The minimum time between 2 progress texts of the M3U EPG load
 const EPG_PROGRESS_MS = 500;
-async function loadEPG(url) {
+/**
+ * Downloads the XMLTV file of an M3U playlist, and swaps in its programs.
+ * @param {string} url
+ * @param {boolean=} quiet True for a new try after a failure: no message until
+ *     there is guide data.
+ */
+async function loadEPG(url, quiet = false) {
   if (epgLoading) return;
   epgLoading = true;
   if (_epgAbortController) _epgAbortController.abort();
@@ -1352,7 +1594,7 @@ async function loadEPG(url) {
   const windowStart = now - 120000;
   const windowEnd = now + 6 * 3600000;  // 6h
 
-  showEPGToast('Downloading EPG data …', 'loading');
+  if (!quiet) showEPGToast('Downloading EPG data …', 'loading');
   try {
     const response = await fetch(url, {signal: ctl.signal});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -1398,8 +1640,11 @@ async function loadEPG(url) {
             newIdMap.set(cid.toLowerCase(), cid);
             if (nmM) {
               newIdMap.set(copyStr(nmM[1].toLowerCase().trim()), cid);
-              const nn = normChannelName(unescapeXml(nmM[1]));
-              if (nn && !newNameMap.has(nn)) newNameMap.set(copyStr(nn), cid);
+              const nn = channelNameKey(unescapeXml(nmM[1]));
+              if (nn && !newNameMap.has(nn))
+                newNameMap.set(copyStr(nn), cid);
+              else if (nn && newNameMap.get(nn) !== cid)
+                newNameMap.set('2:' + copyStr(nn), cid);
             }
           }
         }
@@ -1466,7 +1711,7 @@ async function loadEPG(url) {
           // each yield wrote the status and the toast (approximately 270
           // times for 140,000 programs), and each write made a new frame.
           const tNow = Date.now();
-          if (tNow - progressAt >= EPG_PROGRESS_MS) {
+          if (!quiet && tNow - progressAt >= EPG_PROGRESS_MS) {
             progressAt = tNow;
             const _progMsg = `${(bytesRead / 1048576).toFixed(1)} MB — ${
                 programmeCount.toLocaleString()} programs …`;
@@ -1536,6 +1781,7 @@ async function loadEPG(url) {
     epgData = newData;
     epgIdMap = newIdMap;
     _epgLoadedAt = Date.now();
+    _epgNameMap = newNameMap;
     const byName = applyEpgNameFallback(newNameMap);
 
     renderChannelList();
@@ -1568,6 +1814,10 @@ async function loadEPG(url) {
       hideEPGToast();
       if (currentChannelIndex >= 0 && channels[currentChannelIndex])
         statusArea.innerText = `▶️ ${channels[currentChannelIndex].name}`;
+      return;
+    }
+    if (quiet) {
+      diagLog(`XMLTV (M3U): the new try failed: ${err.message}`);
       return;
     }
     statusArea.innerText = `⚠️ EPG failed: ${err.message}`;

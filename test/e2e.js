@@ -5308,7 +5308,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       {start: Date.now() - 60000, stop: Date.now() + 60000, title: 'Fuzzy Show'}
     ]);
     const n = applyEpgNameFallback(
-        new Map([[normChannelName(ch.name + ' HD'), 'fuzzy.id']]));
+        new Map([[channelNameKey(ch.name + ' HD'), 'fuzzy.id']]));
     const p = getCurrentProgramme(ch.tvgId);
     const alias = epgIdMap.get('nomatch-xyz');
     ch.tvgId = savedId;

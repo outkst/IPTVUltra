@@ -68,7 +68,8 @@ and it shows a program guide (EPG).
   the file format.
 - The app keeps your position in each movie and each episode. On a series,
   **Play** starts the first episode that you did not see. The next episode can
-  start automatically.
+  start automatically. After the last special (season 0), the next episode is
+  the first one of the other seasons that you did not see.
 - You can set a movie, an episode, or a full season to **Watched**.
 - The app selects subtitle tracks and audio tracks in your languages
   automatically. In Settings, you can change **Subtitle size**, **Subtitle
@@ -147,6 +148,9 @@ necessary. If you type an XMLTV URL, the app also downloads that file each
 same in the file. For these channels, the guide uses the XMLTV data. The URL
 can give an `.xml` file or a `.gz` file.
 
+If a download has an error, the app keeps the programs of the previous
+download. It tries again after 30 minutes or more.
+
 In Settings, **Provider XMLTV** also downloads the XMLTV file of the provider
 each 12 hours. This file adds only the channels that the EPG URL does not
 have. You can use it with no EPG URL.
@@ -158,11 +162,19 @@ have. You can use it with no EPG URL.
 3. Optional: to get program data, type the URL of an XMLTV file.
 4. Select **Save Playlist**.
 
+The app finds the program data of a channel by its EPG ID, or by its name. For
+the name, the app ignores the picture quality, for example `HD`. All other parts
+of the name must be the same: `ESPN+` does not get the data of `ESPN`. There is
+1 exception: `BBC One (UK)` or `AMC (East)` can get the data of `BBC One` or
+`AMC`. The app does this only when it is clear which channel is correct.
+
 ## Before you start
 
 You must have these items:
 
-- An LG TV with webOS.
+- An LG TV with webOS 23 or later. The app does not start on webOS 4 or
+  earlier. On webOS 5, webOS 6, and webOS 22, the app can start, but some
+  screens do not have the correct layout. There is no test on these TVs.
 - 1 of these 2 items:
   - The TV in Developer Mode.
   - A TV with root access and the Homebrew Channel.
@@ -218,6 +230,13 @@ npm install
 python mock_server.py 3000   # Terminal 1: the mock provider and the app
 node e2e.js                  # Terminal 2: the end-to-end tests
 node load_order.js           # The sequence of the app scripts (no server)
+node unit/run.js             # The unit tests (no server, no browser)
+```
+
+The unit tests in `test/unit/` need only Node.js:
+
+```bash
+node test/unit/run.js
 ```
 
 For more information, see [`test/README.md`](test/README.md).

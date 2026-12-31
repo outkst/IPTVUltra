@@ -12,6 +12,7 @@ npm install
 python mock_server.py 3000      # terminal 1: mock provider (user/pass) + app at http://localhost:8765
 node e2e.js                     # terminal 2: 345 checks, exit code 1 on a failure
 node load_order.js              # no server necessary: the load order of IPTVUltra/js/
+node unit/run.js                # no server or browser necessary: the unit tests
 ```
 
 The argument of `mock_server.py` is the number of live channels.
@@ -44,6 +45,13 @@ $env:E2E_TIMES = '1'; node e2e.js
 operates at load time must use only functions from the same file or from a
 previous file in the list. A function from a subsequent file is not available
 at that time, and the app stops at start-up.
+
+## Unit tests
+
+`node unit/run.js` runs each file `unit/*.test.js`. These tests need only
+Node.js. They load the app scripts with a stub of the page. Thus, they examine
+the functions of the app, but not the layout or the video. To run the tests
+with a different copy of the app, set `APP_DIR` to its directory.
 
 ## Mock server
 

@@ -66,7 +66,8 @@ function startVodPlayback(p) {
   vodPlay.key = key;
   vodPlay.item = p.item;
   vodPlay.ep = p.ep || null;
-  vodPlay.season = p.season || null;
+  // 0 is a season number (Specials)
+  vodPlay.season = p.season === undefined ? null : p.season;
   vodPlay.epIdx = p.epIdx;
   vodPlay.seasons = p.seasons || null;
   vodPlay.resumeAt = resumeAt;
@@ -636,23 +637,16 @@ function handleVodPlayerKey(e, up, down, left, right, enter) {
 }
 function nextEpisode() {
   if (vodPlay.kind !== 'episode' || !vodPlay.seasons) return null;
-  const si = vodPlay.seasons.findIndex(s => s.num === vodPlay.season);
+  // Provider data can have 2 seasons with the same number
+  const si = vodPlay.seasons.findIndex(s => {
+    const ep = s.num === vodPlay.season && s.episodes[vodPlay.epIdx];
+    return ep && ep.id === vodPlay.ep.id;
+  });
   if (si < 0) return null;
-  const eps = vodPlay.seasons[si].episodes;
-  if (vodPlay.epIdx + 1 < eps.length)
-    return {
-      season: vodPlay.season,
-      epIdx: vodPlay.epIdx + 1,
-      ep: eps[vodPlay.epIdx + 1]
-    };
-  for (let j = si + 1; j < vodPlay.seasons.length; j++)
-    if (vodPlay.seasons[j].episodes.length)
-      return {
-        season: vodPlay.seasons[j].num,
-        epIdx: 0,
-        ep: vodPlay.seasons[j].episodes[0]
-      };
-  return null;
+  const n = nextEpisodePos(vodPlay.seasons, si, vodPlay.epIdx, vodPlay.item.id);
+  if (!n) return null;
+  const s = vodPlay.seasons[n.si];
+  return {season: s.num, epIdx: n.ei, ep: s.episodes[n.ei]};
 }
 function onVodEnded() {
   if (!vodPlay.active) {
@@ -1124,7 +1118,7 @@ function captionSentenceCase(text) {
       if (tag) return tag;
       let r = '';
       for (const ch of txt.toLowerCase()) {
-        if (/[a-z]/.test(ch)) {
+        if (ch !== ch.toUpperCase()) {  // a letter, also with an accent
           r += start ? ch.toUpperCase() : ch;
           start = false;
         } else {
@@ -1133,7 +1127,8 @@ function captionSentenceCase(text) {
         }
       }
       // The word "I" ("I", "I'm", "I'll")
-      return r.replace(/(^|[^a-z'])i(?=$|[^a-z])/g, '$1I');
+      return r.replace(
+          /(^|[^a-z\u00df-\u024f'])i(?=$|[^a-z\u00df-\u024f])/g, '$1I');
     });
   }
   _capSentenceEnd = /[.!?]["')\]]*\s*$/.test(plain);
@@ -1171,8 +1166,34 @@ videoPlayer.textTracks.addEventListener('addtrack', e => {
   // caption layer
   track.addEventListener('cuechange', queueLiveCaptions);
 });
+// Gives the keys of an engine track that find it again after a reload: all its
+// properties, then only its language and label.
+function engineTrackKeys(t) {
+  const k = [t.language || t.lang || '', t.label || t.name || ''].join('|');
+  return [
+    [k, t.originalTextId || '', t.channelsCount || '', t.codecs || ''].join(
+        '|'),
+    k
+  ];
+}
+/**
+ * Finds the track that the user selected before a reload.
+ * @param {!Array<!Object>} tracks The tracks of the engine.
+ * @param {?Array<string>|undefined} pick The keys of the selected track
+ *     (`_livePick`), or null for "Off".
+ * @return {number} The index of the track, or -1.
+ */
+function engineTrackIndex(tracks, pick) {
+  if (!pick) return -1;
+  for (let n = 0; n < pick.length; n++) {
+    const i = tracks.findIndex(t => engineTrackKeys(t)[n] === pick[n]);
+    if (i >= 0) return i;
+  }
+  return -1;
+}
 // Settings language preferences applied to the tracks of Shaka Player when a
-// channel announces them. A selection by the user stays.
+// channel announces them. A selection by the user stays, also after a reload
+// of the same channel (`_livePick`).
 function applyShakaTrackPrefs() {
   const p = liveEngine.shaka;
   if (!p) return;
@@ -1182,7 +1203,9 @@ function applyShakaTrackPrefs() {
     auds = p.getAudioTracks() || [];
     if (subs.length && !liveEngine.subManual) {
       let pick = null;
-      if (settings.subAuto)
+      if (_livePick.sub !== undefined)
+        pick = subs[engineTrackIndex(subs, _livePick.sub)] || null;
+      else if (settings.subAuto)
         pick = settings.subLang === 'any' ?
             subs[0] :
             subs.find(
@@ -1194,11 +1217,13 @@ function applyShakaTrackPrefs() {
       if ((pick && pick.id) !== (cur && cur.id)) shakaSelectText(p, pick);
     }
     if (auds.length > 1 && !liveEngine.audioManual &&
-        settings.audioLang !== 'default') {
-      const t = auds.find(
-          a => trackMatchesLang(
-              {language: a.language || '', label: a.label || ''},
-              settings.audioLang));
+        (_livePick.audio || settings.audioLang !== 'default')) {
+      const t = _livePick.audio ?
+          auds[engineTrackIndex(auds, _livePick.audio)] :
+          auds.find(
+              a => trackMatchesLang(
+                  {language: a.language || '', label: a.label || ''},
+                  settings.audioLang));
       if (t && !t.active) p.selectAudioTrack(t);
     }
   } catch (_) { /* not loaded yet */
@@ -1213,7 +1238,9 @@ function applyHlsTrackPrefs() {
   const subs = h.subtitleTracks || [], auds = h.audioTracks || [];
   if (subs.length && !liveEngine.subManual) {
     let pick = -1;
-    if (settings.subAuto)
+    if (_livePick.sub !== undefined)
+      pick = engineTrackIndex(subs, _livePick.sub);
+    else if (settings.subAuto)
       pick = settings.subLang === 'any' ?
           0 :
           subs.findIndex(
@@ -1224,10 +1251,13 @@ function applyHlsTrackPrefs() {
     h.subtitleDisplay = pick >= 0;
   }
   if (auds.length > 1 && !liveEngine.audioManual &&
-      settings.audioLang !== 'default') {
-    const i = auds.findIndex(
-        t => trackMatchesLang(
-            {language: t.lang || '', label: t.name || ''}, settings.audioLang));
+      (_livePick.audio || settings.audioLang !== 'default')) {
+    const i = _livePick.audio ?
+        engineTrackIndex(auds, _livePick.audio) :
+        auds.findIndex(
+            t => trackMatchesLang(
+                {language: t.lang || '', label: t.name || ''},
+                settings.audioLang));
     if (i >= 0 && i !== h.audioTrack) h.audioTrack = i;
   }
   updateVodTracksHint();
@@ -1247,9 +1277,11 @@ function activateVodTrack() {
       if (it.kind === 'sub') {
         shakaSelectText(p, it.shaka);
         liveEngine.subManual = true;
+        _livePick.sub = it.shaka ? engineTrackKeys(it.shaka) : null;
       } else {
         p.selectAudioTrack(it.shaka);
         liveEngine.audioManual = true;
+        _livePick.audio = engineTrackKeys(it.shaka);
       }
     } catch (_) { /* not loaded yet */
     }
@@ -1264,9 +1296,13 @@ function activateVodTrack() {
       h.subtitleTrack = it.hls;
       h.subtitleDisplay = it.hls >= 0;
       liveEngine.subManual = true;
+      const t = (h.subtitleTracks || [])[it.hls];
+      _livePick.sub = t ? engineTrackKeys(t) : null;
     } else {
       h.audioTrack = it.hls;
       liveEngine.audioManual = true;
+      const t = (h.audioTracks || [])[it.hls];
+      if (t) _livePick.audio = engineTrackKeys(t);
     }
     updateVodTracksHint();
     renderVodTracks();
@@ -1468,6 +1504,7 @@ function reapplySubtitlePrefs() {
   } else if (liveEngine.shaka || liveEngine.hls) {
     // Shaka Player and hls.js have no media service (liveUms is null)
     liveEngine.subManual = false;
+    _livePick.sub = undefined;
     if (liveEngine.shaka)
       applyShakaTrackPrefs();
     else
