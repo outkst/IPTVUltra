@@ -585,10 +585,11 @@ function setNativeSrc(url) {
  * Gives the playing channel to the native pipeline after a fatal engine
  * error. Its own error handler and reload budget take over from here.
  * @param {string} url The URL of the channel.
+ * @param {boolean=} hlsWorks See catchupHlsFailed.
  */
-function liveHandToNative(url) {
+function liveHandToNative(url, hlsWorks = false) {
   if (catchup && catchup.url === url) {
-    catchupHlsFailed(url);
+    catchupHlsFailed(url, hlsWorks);
     return;
   }
   if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
@@ -599,11 +600,24 @@ function liveHandToNative(url) {
     videoPlayer.play().catch(() => {});
   }
 }
+// The tracks that you selected in the tracks menu, for the URL that plays. An
+// automatic reload loads the same URL again, and it must keep the selection. A
+// value is undefined with no selection, and null for "Off".
+const _livePick = {
+  url: '',
+  sub: undefined,
+  audio: undefined
+};
 // Point the live <video> at a channel URL through whichever engine fits.
 // Returns true when an MSE engine took it. A cause (for example 'watchdog')
 // goes to the diagnostics log, so that each unusual start tells why it
 // occurred.
 function loadLiveSource(url, cause = '') {
+  if (_livePick.url !== url) {
+    _livePick.url = url;
+    _livePick.sub = undefined;
+    _livePick.audio = undefined;
+  }
   _lastStreamOpenAt = Date.now();
   _capSentenceEnd = true;  // the first caption of a source starts a sentence
   clearLiveCaptions();
@@ -954,11 +968,15 @@ function onShakaError(url, err) {
   noteStreamFail(
       'Shaka Player', `${cat}/${name}${status ? ` · HTTP ${status}` : ''}`,
       reply);
+  catchupKeepPosition(url);
   if (document.hidden) {
     liveEngine.resumeUrl = url;
     liveEngineDestroy();
     return;
   }
+  // The archive played as HLS until a network error
+  const hlsWorks =
+      isShaka && cat === E.Category.NETWORK && liveEngine.segments > 0;
   const incompatible = isShaka &&
       ((cat === E.Category.MEDIA && code !== E.Code.QUOTA_EXCEEDED_ERROR) ||
        (cat === E.Category.MANIFEST && !notPlaylist));
@@ -968,7 +986,7 @@ function onShakaError(url, err) {
   // shows a black picture, thus the app tells why.
   const relayDown = notPlaylist && HLS_RELAY_NOT_READY.test(reply);
   liveEngineDestroy();
-  liveHandToNative(url);
+  liveHandToNative(url, hlsWorks);
   if (relayDown && !catchup && vodMode === 'live' && !vodPlay.active &&
       currentChannelIndex >= 0 && channels[currentChannelIndex].url === url) {
     statusArea.innerText = '⚠️ The provider did not start this channel';
@@ -1008,6 +1026,13 @@ function shakaRequestType(err) {
  * @param {!shaka.util.Error} err The error.
  */
 function shakaManifestFailed(url, err) {
+  // A paused channel with a picture stays: a new start would play it at the
+  // live point and remove the rewind buffer. Shaka Player tries the refresh
+  // again, and the count starts when you resume.
+  if (videoPlayer.paused && videoPlayer.readyState >= 2) {
+    liveEngine.manifestFails = 0;
+    return;
+  }
   if (++liveEngine.manifestFails < SHAKA_MANIFEST_FAILS) return;
   liveEngine.manifestFails = 0;
   const status = err.code === shaka.util.Error.Code.BAD_HTTP_STATUS ?
@@ -1017,6 +1042,7 @@ function shakaManifestFailed(url, err) {
   diagLog(`Shaka Player: the playlist refresh failed (${what})`);
   if (hlsRelayRestart(url)) return;
   noteStreamFail('Shaka Player', `playlist refresh: ${what}`, '');
+  catchupKeepPosition(url);
   liveEngineDestroy();
   liveHandToNative(url);
 }
@@ -1202,6 +1228,7 @@ function shakaNoVideo() {
       n} video segments, but the video buffer is empty → native pipeline`);
   noteStreamFail('Shaka Player', `no video after ${n} segments`, '');
   _hlsBroken.add(url);
+  catchupKeepPosition(url);
   liveEngineDestroy();
   liveHandToNative(url);
 }
@@ -1514,11 +1541,9 @@ async function xtreamCheckConnections(force = false) {
   // account of the previous playlist must not apply to the next playlist.
   const xt = _xt;
   try {
-    const r = await fetch(
-        `${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}`);
-    if (_xt !== xt) return null;
-    if (!r.ok) return _consInfo;
-    const j = await r.json();
+    const j = await netFetch(
+        `${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}`,
+        NET_ANSWER_MS, r => r.ok ? r.json() : null);
     if (_xt !== xt) return null;
     const ui = j && j.user_info;
     if (!ui) return _consInfo;
@@ -1712,6 +1737,34 @@ function avSyncKeyFor(soundOutput) {
 let _avSyncOrig =
     null;  // { avSync, <key>: value } as found before the app changed anything
 let _avSyncKey = 'avSyncSpeaker';
+// The TV can stop the app with no event (memory limit, power cut). Then the TV
+// keeps the value of the app. Thus, the initial value is also in localStorage
+// while the TV has the value of the app: {key, set, orig}.
+const AV_SYNC_STORE_KEY = 'iptv_avsync_orig';
+/**
+ * Puts the initial TV value back when the previous run of the app did not. If
+ * the TV has a different value now, you changed it after that run, and it
+ * stays.
+ * @param {!Object} s The TV settings from avSyncRead. The function changes
+ *     them.
+ */
+async function avSyncRecover(s) {
+  const left = loadJson(AV_SYNC_STORE_KEY, null);
+  if (!left || !left.key || !left.orig) return;
+  if (s.avSync === 'on' && String(s[left.key]) === left.set) {
+    await hbExec(lunaSettingsCmd(
+        'setSystemSettings', {category: 'sound', settings: left.orig}));
+    Object.assign(s, left.orig);
+    diagLog('AV sync: the previous run did not put the TV value back');
+  }
+  avSyncForget();
+}
+function avSyncForget() {
+  try {
+    localStorage.removeItem(AV_SYNC_STORE_KEY);
+  } catch (_) { /* storage unavailable */
+  }
+}
 function lunaSettingsCmd(method, payload) {
   return `luna-send -n 1 luna://com.webos.settingsservice/${method} '${
       JSON.stringify(payload)}'`;
@@ -1747,6 +1800,7 @@ async function avSyncApplyNow(v) {
   if (_avSyncOrig === null) {
     try {
       const s = await avSyncRead();
+      await avSyncRecover(s);
       _avSyncKey = avSyncKeyFor(s.soundOutput);
       _avSyncOrig = {avSync: s.avSync, [_avSyncKey]: s[_avSyncKey]};
     } catch (e) {
@@ -1755,6 +1809,9 @@ async function avSyncApplyNow(v) {
     }
   }
   try {
+    storageSet(
+        AV_SYNC_STORE_KEY,
+        JSON.stringify({key: _avSyncKey, set: String(v), orig: _avSyncOrig}));
     await hbExec(lunaSettingsCmd('setSystemSettings', {
       category: 'sound',
       settings: {avSync: 'on', [_avSyncKey]: String(v)}
@@ -1782,7 +1839,10 @@ async function avSyncRestoreNow() {
     await hbExec(
         lunaSettingsCmd('setSystemSettings', {category: 'sound', settings: o}));
     // The TV has the initial value again. The next apply reads it again.
-    if (_avSyncOrig === o) _avSyncOrig = null;
+    if (_avSyncOrig === o) {
+      _avSyncOrig = null;
+      avSyncForget();
+    }
     return true;
   } catch (e) {
     // Keep the initial value. The TV can have the value of the app.

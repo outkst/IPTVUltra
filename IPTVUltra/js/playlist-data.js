@@ -16,15 +16,15 @@ function updateStartStatus(
     startStatusBar.classList.remove(
         'start-status-error', 'start-status-success');
   } else if (isError) {
-    startStatusMessage.innerHTML = `❌ ${message}`;
+    startStatusMessage.textContent = `❌ ${message}`;
     startStatusBar.classList.add('start-status-error');
     startStatusBar.classList.remove('start-status-success');
   } else if (isSuccess) {
-    startStatusMessage.innerHTML = `✅ ${message}`;
+    startStatusMessage.textContent = `✅ ${message}`;
     startStatusBar.classList.add('start-status-success');
     startStatusBar.classList.remove('start-status-error');
   } else {
-    startStatusMessage.innerHTML = `✨ ${message}`;
+    startStatusMessage.textContent = `✨ ${message}`;
     startStatusBar.classList.remove(
         'start-status-error', 'start-status-success');
   }
@@ -74,6 +74,73 @@ const HTML_ESCAPES = {
 function escapeHtml(str) {
   if (!str) return '';
   return String(str).replace(/[&<>"']/g, m => HTML_ESCAPES[m]);
+}
+
+// ----- Requests with a time limit -----
+// A provider can accept a request and send no answer. webOS can also stop the
+// network of a hidden app during a request. fetch() has no time limit, thus
+// the app stops a request that gets no data in this time.
+// The tests set shorter times (`let`, not `const`).
+let NET_ANSWER_MS = 20 * 1000;  // the login and the EPG of 1 channel
+// The categories, a channel list, and an XMLTV file: the server can make a
+// large file before it sends the first data
+let NET_DOWNLOAD_MS = 120 * 1000;
+/**
+ * Sends a request, and stops it when no data comes for `ms`.
+ * @param {string} url
+ * @param {number} ms The time limit. It starts again when the headers come and
+ *     at each call of `kick`.
+ * @param {function(!Response, function()): *} read Reads the response. It
+ *     calls its second argument (`kick`) for each part of a long download.
+ * @param {!AbortSignal=} signal Stops the request.
+ * @return {!Promise<*>} The result of `read`.
+ */
+async function netFetch(url, ms, read, signal) {
+  const ctl = new AbortController();
+  const stop = () => ctl.abort();
+  let timer = 0, late = false;
+  const kick = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      late = true;
+      stop();
+    }, ms);
+  };
+  if (signal) {
+    if (signal.aborted) stop();
+    signal.addEventListener('abort', stop);
+  }
+  kick();
+  try {
+    const resp = await fetch(url, {signal: ctl.signal});
+    kick();
+    return await read(resp, kick);
+  } catch (e) {
+    throw late ? new Error('the server does not answer') : e;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', stop);
+  }
+}
+/**
+ * Reads the text of a long download. Response.text() does not tell when data
+ * comes.
+ * @param {!Response} resp
+ * @param {function()} kick See netFetch.
+ * @return {!Promise<string>}
+ */
+async function netText(resp, kick) {
+  if (!resp.body) return resp.text();
+  const reader = resp.body.getReader(), decoder = new TextDecoder();
+  const parts = [];
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    kick();
+    parts.push(decoder.decode(value, {stream: true}));
+  }
+  parts.push(decoder.decode());
+  return parts.join('');
 }
 
 // ----- Streaming Parser (never hangs) -----
@@ -581,14 +648,23 @@ async function refreshPlaylistInBackground(force) {
   let ctl = null;
   try {
     let parsed;
-    if (currentPlaylistType === 'xtream' && _xt)
-      parsed = await xtreamFetchChannels(_xt.base, _xt.user, _xt.pass, null);
-    else if (_m3uSource) {
+    const state = {};
+    if (currentPlaylistType === 'xtream' && _xt) {
+      parsed =
+          await xtreamFetchChannels(_xt.base, _xt.user, _xt.pass, null, state);
+      // With no categories, all the groups go away, and the categories that
+      // the user hid come back. Thus, keep the list that has groups.
+      if (state.noCats && _activePlaylistKey === key &&
+          channels.some(c => c.group))
+        throw new Error('the provider did not send the categories');
+    } else if (_m3uSource) {
       ctl = new AbortController();
       _playlistRefreshCtl = ctl;
-      const resp = await fetch(_m3uSource.url, {signal: ctl.signal});
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const text = await resp.text();
+      const text =
+          await netFetch(_m3uSource.url, NET_DOWNLOAD_MS, (r, kick) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return netText(r, kick);
+          }, ctl.signal);
       parsed = await parseM3UStreaming(
           text, () => !ctl.signal.aborted && _activePlaylistKey === key);
     }
@@ -597,7 +673,7 @@ async function refreshPlaylistInBackground(force) {
         channelListSignature(parsed) !== channelListSignature(channels);
     _playlistCacheAt = Date.now();
     cachePut('playlists', key, {
-      at: _playlistCacheAt,
+      at: state.noCats ? 0 : _playlistCacheAt,
       type: currentPlaylistType,
       channels: parsed,
       tz: _xt ? _xt.tz : undefined,
@@ -619,6 +695,7 @@ async function refreshPlaylistInBackground(force) {
   } catch (e) {
     // goToHomeScreen aborts the download: that is not an error
     if (ctl && ctl.signal.aborted) return false;
+    diagLog(`Playlist refresh failed: ${e.message}`);
     if (force) {
       showEPGToast(
           `Playlist refresh failed: ${e.message}`, 'error', 'Playlist');
@@ -703,7 +780,9 @@ function applyM3UChannels(parsed, url, epgUrl, fromCache) {
   // Start EPG load in background after playlist is ready
   if (epgUrl)
     setTimeout(() => {
-      if (_activePlaylistKey === key) loadEPG(epgUrl);
+      if (_activePlaylistKey !== key) return;
+      startEpgTick();  // it also starts a new try when this download fails
+      epgM3uLoad(epgUrl);
     }, 1500);
 }
 async function loadM3UFromUrl(url, epgUrl = '') {
@@ -716,6 +795,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
   epgData.clear();
   epgIdMap.clear();
   _epgLoadedAt = 0;
+  _epgM3uTries = 0;
   currentEpgUrl = epgUrl;
   setLoadSelectedButtonEnabled(false);
   updateStartStatus(`Fetching playlist...`, false, false, true, 0);
@@ -729,9 +809,10 @@ async function loadM3UFromUrl(url, epgUrl = '') {
       setTimeout(() => refreshPlaylistInBackground(false), 2500);
       return;
     }
-    const response = await fetch(url, {signal: _m3uAbortController.signal});
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    let content = await response.text();
+    let content = await netFetch(url, NET_DOWNLOAD_MS, (r, kick) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return netText(r, kick);
+    }, _m3uAbortController.signal);
     updateStartStatus(
         `Downloaded ${
             (content.length / 1024 / 1024).toFixed(1)} MB, parsing...`,

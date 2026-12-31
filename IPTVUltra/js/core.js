@@ -138,19 +138,47 @@ const SUB_SIZE_OPTIONS = [
 const DIAG_MAX = 50;
 const DIAG_STORE_KEY = 'iptv_diag_log';
 
+// A part of a path that can be a token: a UUID, or a long text with a digit
+// (a file name with an extension is not a token)
+const _RE_PATH_TOKEN = /^(?=[^.]*\d)[\w~%-]{16,}$/;
+/**
+ * Removes the secrets from the URL of an M3U playlist or of a channel. Each
+ * part of the path can be a secret (`/<uuid>/playlist.m3u`). Thus, only the
+ * scheme, the host, the last part of the path, and the names of the query
+ * parameters stay.
+ * @param {string} m The match.
+ * @param {string} head The key type, the scheme, and the host.
+ * @param {string} path The path.
+ * @param {string} query The query and the fragment.
+ * @return {string} The URL with no secrets.
+ */
+function redactUrlKey(m, head, path, query) {
+  const parts = path.split('/').slice(1);
+  const last = parts.pop();
+  return head + parts.map(() => '/***').join('') +
+      (last === undefined ? '' :
+                            '/' + (_RE_PATH_TOKEN.test(last) ? '***' : last)) +
+      query.replace(/#.*$/, '').replace(/([?&][^=&]*=)[^&]*/g, '$1***');
+}
 /**
  * Removes the credentials from a URL, a playlist key, or a favorite id, for the
  * Diagnostics overlay and the log. The function replaces the user name and the
  * password in the query, in the user info, and in the path of an Xtream
- * stream (`/live/<user>/<pass>/` and `/<user>/<pass>/<id>`) with `***`.
+ * stream (`/live/<user>/<pass>/` and `/<user>/<pass>/<id>`) with `***`. It
+ * also replaces a part of a path that can be a token. For the key of an M3U
+ * playlist or a favorite id, see redactUrlKey.
  * @param {*} s The text.
  * @return {string} The text with no credentials.
  */
 function redactCredentials(s) {
   return String(s == null ? '' : s)
-      .replace(
-          /([?&](?:username|password|user|pass|pwd|token)=)[^&#\s]*/gi, '$1***')
       .replace(/(\/\/)[^/@\s]+@/g, '$1***@')
+      .replace(
+          /^([mu]:[a-z][a-z\d+.-]*:\/\/[^/?#\s]*)([^?#\s]*)(\S*)/i,
+          redactUrlKey)
+      .replace(
+          /([?&](?:username|password|user|pass|pwd|token|tok|auth|api_?key|key|sig|signature|hash|u|p)=)[^&#\s"'<>]*/gi,
+          '$1***')
       .replace(
           /\/(live|movie|series|timeshift)\/[^/\s]+\/[^/\s]+\//gi,
           '/$1/***/***/')
@@ -159,6 +187,12 @@ function redactCredentials(s) {
           '$1/***/***/$2')
       .replace(
           /(\/\/[^/\s]+\/(?:playlist|get)\/)[^/\s]+\/[^/\s]+\//gi, '$1***/***/')
+      .replace(
+          /(\/\/[^/\s"'<>]+)(\/[^\s?#"'<>]*)/g,
+          (m, host, path) => host +
+              path.split('/')
+                  .map(p => _RE_PATH_TOKEN.test(p) ? '***' : p)
+                  .join('/'))
       .replace(/^(x:[^|]*\|).+$/, '$1***');
 }
 const _diagLog = (() => {
@@ -202,8 +236,8 @@ function noteStreamFail(engine, what, reply) {
     t: Date.now(),
     name: ch ? ch.name : '',
     engine,
-    what,
-    reply: reply || ''
+    what: redactCredentials(what),
+    reply: redactCredentials(reply)
   };
 }
 window.addEventListener(
@@ -558,11 +592,14 @@ function epgOffsetLoad() {
   _epgExtraMs = c.extra * 60000;
   _epgShiftOn = !!(_epgTz || _epgExtraMs);
 }
-// Milliseconds to add to a provider time t
+// Milliseconds to add to a provider time t. t is a wall clock time that was
+// read as UTC. Thus, the first offset can be from the other side of a DST
+// change, and the second pass gives the offset at the true time.
 function epgShiftAt(t) {
   if (!_epgShiftOn || isNaN(t)) return 0;
-  return _epgExtraMs -
-      (_epgTz ? tzZoneOffsetMin(_epgTz, _epgDst, t) * 60000 : 0);
+  if (!_epgTz) return _epgExtraMs;
+  const o = tzZoneOffsetMin(_epgTz, _epgDst, t);
+  return _epgExtraMs - tzZoneOffsetMin(_epgTz, _epgDst, t - o * 60000) * 60000;
 }
 function epgShiftTime(t) {
   return t + epgShiftAt(t);
@@ -571,7 +608,8 @@ function epgShiftTime(t) {
 // hour, where the provider's clock is ambiguous anyway)
 function epgUnshiftTime(t) {
   if (!_epgShiftOn || isNaN(t)) return t;
-  return t - epgShiftAt(t - epgShiftAt(t));
+  const utc = t - _epgExtraMs;
+  return utc + (_epgTz ? tzZoneOffsetMin(_epgTz, _epgDst, utc) * 60000 : 0);
 }
 // Shift a programme list: dir +1 provider → corrected, −1 corrected → provider
 // (new objects; a cached list must stay as it is)
@@ -759,15 +797,19 @@ let _stdRenderVisible =
 
 // Precompiled regexes reused across many XMLTV parse iterations
 const _RE_CHAN_ID = /id="([^"]*)"/;
-const _RE_DISP_NAME = /<display-name[^>]*>([^<]+)<\/display-name>/;
+// The text of an element, with or with no <![CDATA[ ... ]]> around it. An empty
+// element (<title/>) does not match.
+const _RE_DISP_NAME =
+    /<display-name(?:[^>]*[^>/])?>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>\s*)?<\/display-name>/;
 const _RE_CHAN_ATTR = /channel="([^"]*)"/;
 const _RE_START_ATTR = /start="([^"]*)"/;
 const _RE_STOP_ATTR = /stop="([^"]*)"/;
-const _RE_TITLE_TAG = /<title[^>]*>([^<]*)<\/title>/;
-const _RE_DESC_TAG = /<desc[^>]*>([^<]*)<\/desc>/;
-const _RE_DISP_NAMES = /<display-name[^>]*>([^<]+)<\/display-name>/g;
+const _RE_TITLE_TAG =
+    /<title(?:[^>]*[^>/])?>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>\s*)?<\/title>/;
+const _RE_DESC_TAG =
+    /<desc(?:[^>]*[^>/])?>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>\s*)?<\/desc>/;
+const _RE_DISP_NAMES = new RegExp(_RE_DISP_NAME.source, 'g');
 const _RE_B64 = /^[A-Za-z0-9+/]+=*$/;
-const _RE_B64_ALPHA = /[a-zA-Z]/;
 const _RE_TS_INJECT =
     /\s+start:\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}.*stop:\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}.*/i;
 

@@ -147,6 +147,9 @@ necessary. If you type an XMLTV URL, the app also downloads that file each
 same in the file. For these channels, the guide uses the XMLTV data. The URL
 can give an `.xml` file or a `.gz` file.
 
+If a download has an error, the app keeps the programs of the previous
+download. It tries again after 30 minutes or more.
+
 In Settings, **Provider XMLTV** also downloads the XMLTV file of the provider
 each 12 hours. This file adds only the channels that the EPG URL does not
 have. You can use it with no EPG URL.
@@ -218,6 +221,7 @@ npm install
 python mock_server.py 3000   # Terminal 1: the mock provider and the app
 node e2e.js                  # Terminal 2: the end-to-end tests
 node load_order.js           # The sequence of the app scripts (no server)
+node unit/run.js             # The unit tests (no server, no browser)
 ```
 
 For more information, see [`test/README.md`](test/README.md).

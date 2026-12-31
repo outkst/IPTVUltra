@@ -284,12 +284,17 @@ function catchupExt() {
  * Plays the catch-up from its .ts URL on the native pipeline after Shaka
  * Player could not play the .m3u8 URL.
  * @param {string} url The .m3u8 URL of the catch-up.
+ * @param {boolean=} hlsWorks True when the archive played as HLS before a
+ *     network error. Then the next catch-ups use the .m3u8 URL again.
  */
-function catchupHlsFailed(url) {
-  _catchupHlsFailed = true;
+function catchupHlsFailed(url, hlsWorks = false) {
+  if (!hlsWorks) _catchupHlsFailed = true;
   const c = catchup;
   c.url = url.replace(/\.m3u8$/, '.ts');
-  diagLog('Catch-up: Shaka Player cannot play the archive as HLS → .ts URL');
+  diagLog(
+      hlsWorks ?
+          'Catch-up: a network error stopped Shaka Player → .ts URL' :
+          'Catch-up: Shaka Player cannot play the archive as HLS → .ts URL');
   umsNoteCurrentId();
   setNativeSrc(c.url);
   liveUmsRefresh();
@@ -307,14 +312,26 @@ function catchupSeekOnLoad(c) {
     }
   }, {once: true});
 }
+/**
+ * Keeps the position of the catch-up that plays, before its engine stops. The
+ * next load of the catch-up starts there. Before the metadata of the stream,
+ * the position is not known: the last value stays.
+ * @param {string} url The URL that plays.
+ */
+function catchupKeepPosition(url) {
+  if (catchup && catchup.url === url && videoPlayer.readyState >= 1 &&
+      videoPlayer.currentTime > 0)
+    catchup.seekTo = videoPlayer.currentTime;
+}
 // Server timezone is needed for timeshift start times; cached loads skip the
 // auth call, so fetch it lazily
 function xtreamEnsureServerInfo() {
   if (!_xt || _xt.tz || _xt.tzPending) return;
   const xt = _xt;
   xt.tzPending = true;
-  fetch(`${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}`)
-      .then(r => r.json())
+  netFetch(
+      `${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}`,
+      NET_ANSWER_MS, r => r.json())
       .then(d => {
         if (_xt !== xt) return;
         xt.tz = (d && d.server_info && d.server_info.timezone) || 'UTC';
@@ -344,11 +361,13 @@ async function fetchXtreamEpgFull(tvgId, streamId) {
   _epgFullFetched.add(tvgId);
   _epgFullPending.add(tvgId);
   try {
-    const resp =
-        await fetch(`${xt.base}/player_api.php?username=${xt.u}&password=${
-            xt.pw}&action=get_simple_data_table&stream_id=${streamId}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
+    const data = await netFetch(
+        `${xt.base}/player_api.php?username=${xt.u}&password=${
+            xt.pw}&action=get_simple_data_table&stream_id=${streamId}`,
+        NET_ANSWER_MS, resp => {
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          return resp.json();
+        }, _epgCtl.signal);
     if (_xt !== xt) return;
     const listings = data && data.epg_listings;
     // An empty or bad answer is not data: a later Left asks again
@@ -1243,6 +1262,47 @@ function unescapeXml(s) {
       .replace(/&nbsp;/g, ' ');
 }
 
+// The Base64 text of 3 bytes looks the same as a plain word of 4 letters
+// (`Used` gives `Rǝ`). Thus, its result must be a usual short text: letters
+// and digits, or only characters that are not ASCII.
+const _RE_B64_SHORT = /^(?:[A-Za-z0-9][A-Za-z0-9 .&'!?-]*|[^\x00-\x7f]+)$/;
+/**
+ * Tells if text from decodeBase64Field is a title or a description, and not
+ * plain text that was decoded (`Seinfeld` gives `Iè§}é]`).
+ * @param {string} s The field.
+ * @param {string} r The decoded text.
+ * @param {boolean} latin1 True when the bytes are not UTF-8. Then each byte
+ *     gives a character, and the text must have more signs of a language.
+ * @return {boolean}
+ */
+function base64TextOk(s, r, latin1) {
+  const padded = s.endsWith('=');  // plain text does not end with =
+  let word = 0, high = 0, ctrl = 0;
+  for (let i = 0; i < r.length; i++) {
+    const c = r.charCodeAt(i);
+    if (c < 0x20 &&
+        (r.length < 10 || (c !== 0x09 && c !== 0x0A && c !== 0x0D))) {
+      ctrl++;
+    } else if (c >= 0x80) {
+      high++;
+      // Latin-1: a letter, or a sign that a text can have (¡ ¿ « » ° ª º ·, and
+      // the quotation marks and dashes of Windows-1252)
+      if (latin1 && !padded &&
+          (c < 0xC0 ?
+               !/[\x91-\x97\xA0\xA1\xAA\xAB\xB0\xB7\xBA\xBB\xBF]/.test(r[i]) :
+               c === 0xD7 || c === 0xF7))
+        return false;
+    } else if (/[A-Za-z0-9 ]/.test(r[i]))
+      word++;
+  }
+  // A long description can have 1 control character that is an error
+  if (ctrl && (latin1 || ctrl * 16 > r.length)) return false;
+  if (padded) return r.length > 0;
+  if (s.length === 4) return !latin1 && _RE_B64_SHORT.test(r);
+  if (latin1) return word >= 2 * high && word * 2 >= r.length;
+  return word + high > 0;
+}
+
 function decodeBase64Field(s) {
   if (!s || s.length % 4 !== 0 || !_RE_B64.test(s)) return s || '';
   try {
@@ -1251,17 +1311,12 @@ function decodeBase64Field(s) {
     // produces mojibake when the actual content is multi-byte UTF-8.
     try {
       const r = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
-      if (r.length > 0 && _RE_B64_ALPHA.test(r)) return r;
+      if (base64TextOk(s, r, false)) return r;
     } catch (_) { /* not valid UTF-8 */
     }
     // Fallback: treat as Latin-1
     const r = String.fromCharCode(...bytes);
-    let ok = r.length > 0;
-    for (let ci = 0; ok && ci < r.length; ci++) {
-      const c = r.charCodeAt(ci);
-      if (c < 0x20 && c !== 0x09 && c !== 0x0A) ok = false;
-    }
-    if (ok && _RE_B64_ALPHA.test(r)) return r;
+    if (base64TextOk(s, r, true)) return r;
   } catch (e) {
   }
   return s;
@@ -1278,8 +1333,13 @@ const EPG_FAV_BATCH = 100;
 const EPG_FAV_RESCANS = 3;
 let _epgFavPending = [];  // favorite tvgIds that are not in the queue
 let _epgFavRescans = 0;
+// Stops the EPG requests of a playlist when a different playlist loads. Thus,
+// they do not keep the places of EPG_FETCH_CONCURRENCY.
+let _epgCtl = new AbortController();
 function resetLazyEpg() {
   _xt = null;
+  _epgCtl.abort();
+  _epgCtl = new AbortController();
   _xtStreamIdByTvgId = new Map();
   _epgFetchMeta.clear();
   _epgQueue = [];
@@ -1417,11 +1477,13 @@ async function fetchXtreamEpgFor(tvgId) {
   let ok = false;
   let nearNow = null;  // the listing for the clock offset of the panel
   try {
-    const resp = await fetch(`${xt.base}/player_api.php?username=${
-        xt.u}&password=${xt.pw}&action=get_short_epg&stream_id=${
-        streamId}&limit=${EPG_XT_LIMIT}`);
-    if (resp.ok) {
-      const data = await resp.json();
+    const data = await netFetch(
+        `${xt.base}/player_api.php?username=${xt.u}&password=${
+            xt.pw}&action=get_short_epg&stream_id=${streamId}&limit=${
+            EPG_XT_LIMIT}`,
+        NET_ANSWER_MS, resp => resp.ok ? resp.json() : undefined,
+        _epgCtl.signal);
+    if (data !== undefined) {
       ok = true;
       const listings = data && data.epg_listings;
       if (Array.isArray(listings)) {
@@ -1678,7 +1740,17 @@ let XMLTV_START_DELAY_MS = 4000;  // after the channel list, before the fetch
 const XMLTV_MAX_PROGS = 150000;
 const XMLTV_SLICE_MS = 8;  // processor time of the parser before it yields
 const XMLTV_DESC_MAX = 160;
-let _xmltv = {epgUrl: '', gen: 0, at: 0, due: 0, loading: false, info: ''};
+// A program with no stop attribute that starts before this time is over
+const XMLTV_NO_STOP_MS = 12 * 3600000;
+let _xmltv = {
+  epgUrl: '',
+  gen: 0,
+  at: 0,
+  due: 0,
+  fails: 0,  // downloads in sequence that had a source with an error
+  loading: false,
+  info: ''
+};
 
 /**
  * Sets the XMLTV address of the Xtream playlist that loads next, and removes
@@ -1700,6 +1772,7 @@ function xmltvSetSource(url) {
     gen: _xmltv.gen + 1,
     at: 0,
     due: 0,
+    fails: 0,
     loading: false,
     info: ''
   };
@@ -1741,7 +1814,8 @@ async function xmltvStart() {
   await xmltvRestore();
   if (gen !== _xmltv.gen) return;
   const now = Date.now();
-  _xmltv.due = _xmltv.at ? _xmltv.at + XMLTV_REFRESH_MS : 0;
+  // xmltvRestore gives an earlier time when a source had an error
+  if (_xmltv.at && !_xmltv.due) _xmltv.due = _xmltv.at + XMLTV_REFRESH_MS;
   if (_xmltv.due < now + XMLTV_START_DELAY_MS) {
     _xmltv.due = now + XMLTV_START_DELAY_MS;
     setTimeout(xmltvTick, XMLTV_START_DELAY_MS + 50);
@@ -1794,6 +1868,7 @@ async function xmltvRestore() {
     if (keep.length) data.set(k, keep);
   }
   if (!data.size) return 0;
+  _xmltv.due = rec.due || 0;
   xmltvApply(data, new Map(rec.alias || []), rec.at, 'cache');
   return data.size;
 }
@@ -1915,7 +1990,8 @@ function xmltvRefreshRows() {
 /**
  * Downloads and reads the XMLTV sources of the Xtream playlist, 1 after the
  * other. The result goes into the cache. A source with an error does not stop
- * the other sources.
+ * the other sources. Its programs from the previous download stay, and the
+ * next try is after XMLTV_RETRY_MS (2 times longer after each try).
  * @param {!Array<string>} urls See xmltvSources.
  * @return {!Promise<number>} The number of channels with data, 0 on an error.
  */
@@ -1934,9 +2010,11 @@ async function loadXtreamXmltv(urls) {
           `Downloading guide data (XMLTV ${i + 1} of ${urls.length}) …`,
           'loading');
       try {
-        const resp = await fetch(urls[i]);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const res = await xmltvParse(await xmltvTextReader(resp.body), live);
+        const res =
+            await netFetch(urls[i], NET_DOWNLOAD_MS, async (r, kick) => {
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              return xmltvParse(await xmltvTextReader(r.body, kick), live);
+            });
         if (!live()) return 0;
         truncated = truncated || res.truncated;
         if (!data) {
@@ -1953,21 +2031,41 @@ async function loadXtreamXmltv(urls) {
     if (!data || !data.size)
       throw new Error(
           errors.join(', ') || 'no channel of the playlist in the file');
+    if (errors.length) {
+      // The previous programs, for the channels that the new data does not have
+      const from = Date.now() - XMLTV_BACK_MS, old = new Map();
+      for (const [k, l] of xmltvData) {
+        const keep = l.filter(p => p.stop >= from);
+        if (keep.length) old.set(k, keep);
+      }
+      xmltvAddSource(data, alias, {data: old, alias: _xmltvAlias});
+      state.fails++;
+    } else
+      state.fails = 0;
     xmltvApply(data, alias, Date.now(), 'download');
     state.info += ` · ${((Date.now() - t0) / 1000).toFixed(1)} s${
         truncated ? ' · limit of programs' :
                     ''}${errors.length ? ' · ' + errors.join(', ') : ''}`;
     for (const e of errors) diagLog(`XMLTV: ${e}`);
-    state.due = Date.now() + XMLTV_REFRESH_MS;
+    state.due = Date.now() +
+        (state.fails ? Math.min(
+                           XMLTV_REFRESH_MS,
+                           XMLTV_RETRY_MS * Math.pow(2, state.fails - 1)) :
+                       XMLTV_REFRESH_MS);
     showEPGToast(
         `${data.size.toLocaleString()} channels from XMLTV`, 'success',
         'Guide data');
     hideEPGToast(3000);
     const parts = await xmltvPack(data, live);
     if (parts)
-      await cachePut(
-          'playlists', 'xmltv|' + key,
-          {at: state.at, url: urls.join(' '), v: 3, parts, alias: [...alias]});
+      await cachePut('playlists', 'xmltv|' + key, {
+        at: state.at,
+        due: state.due,
+        url: urls.join(' '),
+        v: 3,
+        parts,
+        alias: [...alias]
+      });
     return data.size;
   } catch (e) {
     if (live()) {
@@ -1995,7 +2093,7 @@ function xmltvAddSource(data, alias, res) {
   for (const [k, l] of res.data)
     if (!data.has(k)) data.set(k, l);
   for (const [t, k] of res.alias)
-    if (!data.has(t) && !alias.has(t)) alias.set(t, k);
+    if (!data.has(t) && !alias.has(t) && data.has(k)) alias.set(t, k);
 }
 
 /**
@@ -2003,9 +2101,10 @@ function xmltvAddSource(data, alias, res) {
  * 1f 8b, and the reader unpacks it. The server sends such a file with no
  * Content-Encoding.
  * @param {!ReadableStream<!Uint8Array>} body
+ * @param {function()=} onData Runs for each part of the download.
  * @return {!Promise<!ReadableStreamDefaultReader<string>>}
  */
-async function xmltvTextReader(body) {
+async function xmltvTextReader(body, onData) {
   const src = body.getReader();
   const head = await src.read();
   let first = head.done ? null : head.value;
@@ -2017,6 +2116,7 @@ async function xmltvTextReader(body) {
         return;
       }
       const {done, value} = await src.read();
+      if (onData) onData();
       if (done)
         ctl.close();
       else
@@ -2030,6 +2130,22 @@ async function xmltvTextReader(body) {
     if (typeof DecompressionStream === 'undefined')
       throw new Error('this TV cannot unpack a .gz file');
     bytes = bytes.pipeThrough(new DecompressionStream('gzip'));
+  }
+  if (typeof TextDecoderStream === 'undefined') {
+    // Chromium 68 (webOS 5) has no TextDecoderStream
+    const r = bytes.getReader(), decoder = new TextDecoder();
+    return {
+      async read() {
+        const {done, value} = await r.read();
+        return {
+          done,
+          value: done ? undefined : decoder.decode(value, {stream: true})
+        };
+      },
+      cancel(reason) {
+        return r.cancel(reason);
+      }
+    };
   }
   return bytes.pipeThrough(new TextDecoderStream()).getReader();
 }
@@ -2106,7 +2222,8 @@ async function xmltvParse(reader, live) {
       if (s >= cur) {
         const a = buf.indexOf('channel="', s) + 9;
         const k = a > 8 && a < idx ?
-            m.keep.get(buf.substring(a, buf.indexOf('"', a)).toLowerCase()) :
+            m.keep.get(unescapeXml(buf.substring(a, buf.indexOf('"', a)))
+                           .toLowerCase()) :
             undefined;
         const p = k ? xmltvProgramme(buf.substring(s, idx), from, to) : null;
         if (p) {
@@ -2132,10 +2249,23 @@ async function xmltvParse(reader, live) {
   }
   if (stop) reader.cancel().catch(() => {});
   buf = '';
+  for (const [k, l] of data) {
+    l.sort((x, y) => x.start - y.start);
+    // The stop attribute is optional in XMLTV. A program with no stop stops at
+    // the start of the next program (the last one after 1 h), as in loadEPG.
+    if (l.every(p => p.stop)) continue;
+    for (let i = 0; i < l.length; i++)
+      if (!l[i].stop)
+        l[i].stop = i + 1 < l.length ? l[i + 1].start : l[i].start + 3600000;
+    const kept = l.filter(p => p.stop > p.start && p.stop >= from);
+    if (kept.length)
+      data.set(k, kept);
+    else
+      data.delete(k);
+  }
   const alias = new Map();
   for (const [t, k] of m.byName)
     if (!m.own.has(t) && data.has(k)) alias.set(t, k);
-  for (const l of data.values()) l.sort((x, y) => x.start - y.start);
   return {data, alias, truncated: stop === 'limit'};
 }
 
@@ -2148,7 +2278,7 @@ async function xmltvParse(reader, live) {
 function xmltvChannel(xml, m) {
   const idM = _RE_CHAN_ID.exec(xml);
   if (!idM) return;
-  const id = idM[1].toLowerCase();
+  const id = unescapeXml(idM[1]).toLowerCase();
   if (id.startsWith('dummy-')) return;  // placeholder channels of the service
   let k = m.ids.get(id);
   if (k) {
@@ -2174,15 +2304,18 @@ function xmltvChannel(xml, m) {
  * @param {string} xml
  * @param {number} from Programs that stop before this time are not kept.
  * @param {number} to Programs that start after this time are not kept.
- * @return {?Object} {start, stop, title, desc}, or null.
+ * @return {?Object} {start, stop, title, desc}, or null. The stop is 0 when
+ *     the element has no stop attribute (xmltvParse sets it later).
  */
 function xmltvProgramme(xml, from, to) {
   const st = _RE_START_ATTR.exec(xml);
   const start = st ? parseXMLTVDate(st[1]) : null;
   if (start === null || start > to) return null;
   const sp = _RE_STOP_ATTR.exec(xml);
-  const stop = sp ? parseXMLTVDate(sp[1]) : null;
-  if (stop === null || stop < from || stop <= start) return null;
+  const stop = sp ? parseXMLTVDate(sp[1]) : 0;
+  if (stop === null) return null;
+  if (stop ? stop < from || stop <= start : start < from - XMLTV_NO_STOP_MS)
+    return null;
   const ti = _RE_TITLE_TAG.exec(xml);
   const de = _RE_DESC_TAG.exec(xml);
   let desc = de ? unescapeXml(de[1].trim()) : '';
@@ -2193,6 +2326,65 @@ function xmltvProgramme(xml, from, to) {
     title: ti ? copyStr(unescapeXml(ti[1].trim())) : '',
     desc: copyStr(desc)
   };
+}
+
+// ── XMLTV for an M3U playlist: when to download ───────────────
+// The start of the app can be before the Wi-Fi operates. Thus, a first
+// download that fails gets a new try after 2 min (2 times), then each 30 min.
+const EPG_M3U_RETRY_MS = 2 * 60000;
+const EPG_M3U_RETRY_LATER_MS = 30 * 60000;
+// A download that is not complete after this time gets no more data (loadEPG
+// has a limit of 200 MB)
+const EPG_M3U_LOAD_MAX_MS = 15 * 60000;
+let _epgM3uTryAt = 0;  // the start of the last download
+let _epgM3uTries = 0;  // the downloads of this playlist with no guide data
+
+/**
+ * Downloads the XMLTV file of the M3U playlist. An XML id with an entity
+ * (`A&amp;E.us`) then also gets its text form (`A&E.us`), because a tvg-id has
+ * the text form.
+ * @param {string} url
+ */
+async function epgM3uLoad(url) {
+  _epgM3uTryAt = Date.now();
+  _epgM3uTries++;
+  const key = _activePlaylistKey;
+  await loadEPG(url);
+  if (_activePlaylistKey !== key || currentPlaylistType !== 'm3u') return;
+  let n = 0;
+  for (const id of epgData.keys()) {
+    if (id.indexOf('&') === -1) continue;
+    const k = unescapeXml(id).toLowerCase();
+    if (epgIdMap.get(k) === id) continue;
+    epgIdMap.set(k, id);
+    n++;
+  }
+  if (!n) return;
+  renderChannelList();
+  updateNowNext();
+}
+
+/**
+ * Starts the XMLTV download of the M3U playlist when it is due. The minute
+ * tick calls it.
+ * @param {number} now The current time in ms.
+ */
+function epgM3uTick(now) {
+  if (!currentEpgUrl) return;
+  if (epgLoading) {
+    if (now - _epgM3uTryAt < EPG_M3U_LOAD_MAX_MS || !_epgAbortController)
+      return;
+    _epgAbortController.abort();
+    _epgAbortController = null;
+    epgLoading = false;
+    diagLog('XMLTV (M3U): the download did not end, and the app stopped it');
+    hideEPGToast();
+  }
+  const wait = _epgM3uTries < 3 ? EPG_M3U_RETRY_MS : EPG_M3U_RETRY_LATER_MS;
+  // Re-download the XMLTV feed periodically so the 6h window never runs dry
+  if (_epgLoadedAt ? now - _epgLoadedAt > EPG_M3U_REFRESH_MS :
+                     now - _epgM3uTryAt >= wait)
+    epgM3uLoad(currentEpgUrl);
 }
 
 // ── Minute tick ───────────────────────────────────────────────
@@ -2296,10 +2488,7 @@ function epgMinuteTick() {
           (p.title.length > 36 ? p.title.substring(0, 34) + '…' : p.title) :
           '';
     }
-    // Re-download the XMLTV feed periodically so the 6h window never runs dry
-    if (currentEpgUrl && !epgLoading && _epgLoadedAt &&
-        now - _epgLoadedAt > EPG_M3U_REFRESH_MS)
-      loadEPG(currentEpgUrl);
+    epgM3uTick(now);
   }
   updateNowNext();
   if (livePlayer.active &&
@@ -2344,24 +2533,31 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
 
     // 1. Authenticate (only on a fresh load; a cached list is trusted until the
     // background refresh)
-    const authResp =
-        await fetch(`${base}/player_api.php?username=${u}&password=${pw}`);
-    if (!authResp.ok) throw new Error(`Auth HTTP ${authResp.status}`);
-    const authData = await authResp.json();
+    const authData = await netFetch(
+        `${base}/player_api.php?username=${u}&password=${pw}`, NET_ANSWER_MS,
+        r => {
+          if (!r.ok) throw new Error(`Auth HTTP ${r.status}`);
+          return r.json();
+        });
     if (authData.user_info && authData.user_info.auth === 0)
       throw new Error('Invalid username or password');
     updateStartStatus(
         'Authenticated! Loading categories …', false, false, true, 15);
     const tz = (authData.server_info && authData.server_info.timezone) || 'UTC';
 
+    const state = {};
     const parsed = await xtreamFetchChannels(
         base, username, password,
-        (msg, pct) => updateStartStatus(msg, false, false, true, pct));
+        (msg, pct) => updateStartStatus(msg, false, false, true, pct), state);
     applyXtreamChannels(parsed, base, username, password, false, tz);
     _playlistCacheAt = Date.now();
-    cachePut(
-        'playlists', key,
-        {at: _playlistCacheAt, type: 'xtream', channels: parsed, tz});
+    // A list with no categories is not complete: the next start loads it again
+    cachePut('playlists', key, {
+      at: state.noCats ? 0 : _playlistCacheAt,
+      type: 'xtream',
+      channels: parsed,
+      tz
+    });
   } catch (err) {
     updateStartStatus(`Error: ${err.message}`, true, false, false, 0);
     setLoadSelectedButtonEnabled(true);
@@ -2376,35 +2572,41 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
 }
 // Categories + live streams from the provider, mapped to the internal channel
 // shape in batches. progress(msg, pct) is optional (the start page shows it;
-// the background refresh passes null).
-async function xtreamFetchChannels(base, username, password, progress) {
+// the background refresh passes null). state.noCats becomes true when the
+// provider sent no categories, but the channels have a category.
+async function xtreamFetchChannels(
+    base, username, password, progress, state = {}) {
   const u = encodeURIComponent(username), pw = encodeURIComponent(password);
   const note = (msg, pct) => {
     if (progress) progress(msg, pct);
   };
   let catMap = {};
   try {
-    const catResp = await fetch(`${base}/player_api.php?username=${
-        u}&password=${pw}&action=get_live_categories`);
-    if (catResp.ok) {
-      const cats = await catResp.json();
-      if (Array.isArray(cats))
-        cats.forEach(c => {
-          catMap[String(c.category_id)] = c.category_name;
-        });
-    }
+    const cats = await netFetch(
+        `${base}/player_api.php?username=${u}&password=${
+            pw}&action=get_live_categories`,
+        NET_DOWNLOAD_MS, r => r.ok ? r.json() : null);
+    if (Array.isArray(cats))
+      cats.forEach(c => {
+        catMap[String(c.category_id)] = String(c.category_name || '');
+      });
   } catch { /* categories are optional */
   }
   note('Loading channel list …', 30);
-  const streamsResp = await fetch(`${base}/player_api.php?username=${
-      u}&password=${pw}&action=get_live_streams`);
-  if (!streamsResp.ok) throw new Error(`Streams HTTP ${streamsResp.status}`);
-  const streamsText = await streamsResp.text();
+  const streamsText = await netFetch(
+      `${base}/player_api.php?username=${u}&password=${
+          pw}&action=get_live_streams`,
+      NET_DOWNLOAD_MS, (r, kick) => {
+        if (!r.ok) throw new Error(`Streams HTTP ${r.status}`);
+        return netText(r, kick);
+      });
   note('Parsing channels …', 55);
   await new Promise(r => setTimeout(r, 0));  // yield before heavy JSON parse
   const streams = JSON.parse(streamsText);
   if (!Array.isArray(streams) || !streams.length)
     throw new Error('No live channels found');
+  state.noCats =
+      !Object.keys(catMap).length && streams.some(s => s.category_id);
   const parsed = [];
   const pre = xtreamLiveUrlPrefix(base, username, password);
   const BATCH = 5000;
@@ -2416,9 +2618,10 @@ async function xtreamFetchChannels(base, username, password, progress) {
           (parseInt(s.tv_archive_duration) || 0) :
           0;
       parsed.push({
-        name: s.name || 'Unknown',
-        tvgId: s.epg_channel_id || String(s.stream_id),
-        tvgLogo: s.stream_icon || '',
+        // A server can send a number for a name or an id
+        name: String(s.name || 'Unknown'),
+        tvgId: String(s.epg_channel_id || s.stream_id),
+        tvgLogo: String(s.stream_icon || ''),
         group: catMap[String(s.category_id)] || '',
         url: pre + s.stream_id + '.m3u8',
         streamId: s.stream_id,
@@ -2442,9 +2645,14 @@ function applyXtreamChannels(
     parsed, base, username, password, fromCache, tz, epgOffsetMin) {
   // The cache key has no password. Thus, make the URLs from the current one.
   const pre = xtreamLiveUrlPrefix(base, username, password);
-  for (const ch of parsed)
+  for (const ch of parsed) {
     if (ch.streamId != null && ch.streamId !== '')
       ch.url = pre + ch.streamId + '.m3u8';
+    // A list from the cache of an earlier version can have numbers
+    if (typeof ch.name !== 'string') ch.name = String(ch.name || 'Unknown');
+    if (typeof ch.tvgId !== 'string') ch.tvgId = String(ch.tvgId || '');
+    if (typeof ch.group !== 'string') ch.group = String(ch.group || '');
+  }
   channels = parsed;
   buildChannelIndexMap();
   _xt = {

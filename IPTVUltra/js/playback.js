@@ -6,6 +6,10 @@
 // A frozen picture (the playhead does not move, readyState 3 or 4) gets this
 // number of times the checks of a stall before a reload.
 const STALL_FROZEN_FACTOR = 2;
+// After this time of good playback, the versions that failed before get a new
+// try when the stream stops. A shorter time could change between 2 bad
+// versions without end.
+const ALT_RETRY_GOOD_MS = 5 * 60000;
 function startStallWatchdog() {
   stopStallWatchdog();
   stallLastTime = -1;
@@ -78,6 +82,9 @@ function startStallWatchdog() {
       stallLastTime = t;
       // ~30 s of steady playback restores the auto-reload budget
       if (++_stallGoodChecks >= 15) _reloadAttempts = 0;
+      if (_altTried.size > 1 && !catchup &&
+          _stallGoodChecks * STALL_CHECK_INTERVAL_MS >= ALT_RETRY_GOOD_MS)
+        _altTried = new Set([currentChannelIndex]);
     }
   }, STALL_CHECK_INTERVAL_MS);
 }
@@ -609,10 +616,8 @@ function reloadStream(auto, cause) {
     _reloadAttempts = 0;  // a manual reload restores the auto-reload budget
   stopStallWatchdog();
   const c = catchup && catchup.chIdx === currentChannelIndex ? catchup : null;
-  // A catch-up continues from the position in the program. Before the
-  // metadata of the stream, the position is not known: keep the last value.
-  if (c && videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0)
-    c.seekTo = videoPlayer.currentTime;
+  // A catch-up continues from the position in the program
+  if (c) catchupKeepPosition(c.url);
   const url = c ? c.url : channels[currentChannelIndex].url;
   const wasPlaying = !videoPlayer.paused;
   videoPlayer.pause();
