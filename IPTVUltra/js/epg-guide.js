@@ -1265,7 +1265,9 @@ function unescapeXml(s) {
 // The Base64 text of 3 bytes looks the same as a plain word of 4 letters
 // (`Used` gives `Rǝ`). Thus, its result must be a usual short text: letters
 // and digits, or only characters that are not ASCII.
-const _RE_B64_SHORT = /^(?:[A-Za-z0-9][A-Za-z0-9 .&'!?-]*|[^\x00-\x7f]+)$/;
+const _RE_B64_SHORT = /^(?:[A-Za-z0-9][A-Za-z0-9 .&'!?/-]*|[^\x00-\x7f]+)$/;
+// A field of 4 characters that a title can have: `News`, `ESPN`, `1923`, `BBC1`
+const _RE_PLAIN_SHORT = /^(?:[A-Za-z]?[a-z]*|[A-Z]+)\d*$/;
 /**
  * Tells if text from decodeBase64Field is a title or a description, and not
  * plain text that was decoded (`Seinfeld` gives `Iè§}é]`).
@@ -1277,11 +1279,12 @@ const _RE_B64_SHORT = /^(?:[A-Za-z0-9][A-Za-z0-9 .&'!?-]*|[^\x00-\x7f]+)$/;
  */
 function base64TextOk(s, r, latin1) {
   const padded = s.endsWith('=');  // plain text does not end with =
+  // A short text can have a line break only at its end
+  const end = padded || r.length >= 10 ? 0 : r.replace(/[\n\r]*\n$/, '').length;
   let word = 0, high = 0, ctrl = 0;
   for (let i = 0; i < r.length; i++) {
     const c = r.charCodeAt(i);
-    if (c < 0x20 &&
-        (r.length < 10 || (c !== 0x09 && c !== 0x0A && c !== 0x0D))) {
+    if (c < 0x20 && (i < end || (c !== 0x09 && c !== 0x0A && c !== 0x0D))) {
       ctrl++;
     } else if (c >= 0x80) {
       high++;
@@ -1298,7 +1301,11 @@ function base64TextOk(s, r, latin1) {
   // A long description can have 1 control character that is an error
   if (ctrl && (latin1 || ctrl * 16 > r.length)) return false;
   if (padded) return r.length > 0;
-  if (s.length === 4) return !latin1 && _RE_B64_SHORT.test(r);
+  // `S1:` and `(R)` give fields that are not a word (`UzE6`, `KFIp`)
+  if (s.length === 4)
+    return !latin1 &&
+        (_RE_B64_SHORT.test(r) ||
+         (!_RE_PLAIN_SHORT.test(s) && /^[ -~]+$/.test(r) && word > 0));
   if (latin1) return word >= 2 * high && word * 2 >= r.length;
   return word + high > 0;
 }
@@ -2349,7 +2356,7 @@ async function epgM3uLoad(url) {
   _epgM3uTryAt = Date.now();
   _epgM3uTries++;
   const key = _activePlaylistKey;
-  await loadEPG(url);
+  await loadEPG(url, !_epgLoadedAt && _epgM3uTries > 1);
   if (_activePlaylistKey !== key || currentPlaylistType !== 'm3u') return;
   let n = 0;
   for (const id of epgData.keys()) {
@@ -2550,8 +2557,10 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
         base, username, password,
         (msg, pct) => updateStartStatus(msg, false, false, true, pct), state);
     applyXtreamChannels(parsed, base, username, password, false, tz);
-    _playlistCacheAt = Date.now();
-    // A list with no categories is not complete: the next start loads it again
+    // A list with no categories is not complete: the next start loads it
+    // again. After a failed category request, playlistRefreshTick also loads it
+    // again while the app stays open.
+    _playlistCacheAt = state.catsFailed ? 0 : Date.now();
     cachePut('playlists', key, {
       at: state.noCats ? 0 : _playlistCacheAt,
       type: 'xtream',
@@ -2574,19 +2583,21 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
 // shape in batches. progress(msg, pct) is optional (the start page shows it;
 // the background refresh passes null). state.noCats becomes true when the
 // provider sent no categories, but the channels have a category.
+// state.catsFailed becomes true when also the category request failed.
 async function xtreamFetchChannels(
     base, username, password, progress, state = {}) {
   const u = encodeURIComponent(username), pw = encodeURIComponent(password);
   const note = (msg, pct) => {
     if (progress) progress(msg, pct);
   };
-  let catMap = {};
+  let catMap = {}, gotCats = false;
   try {
     const cats = await netFetch(
         `${base}/player_api.php?username=${u}&password=${
             pw}&action=get_live_categories`,
         NET_DOWNLOAD_MS, r => r.ok ? r.json() : null);
-    if (Array.isArray(cats))
+    gotCats = Array.isArray(cats);
+    if (gotCats)
       cats.forEach(c => {
         catMap[String(c.category_id)] = String(c.category_name || '');
       });
@@ -2607,6 +2618,7 @@ async function xtreamFetchChannels(
     throw new Error('No live channels found');
   state.noCats =
       !Object.keys(catMap).length && streams.some(s => s.category_id);
+  state.catsFailed = state.noCats && !gotCats;
   const parsed = [];
   const pre = xtreamLiveUrlPrefix(base, username, password);
   const BATCH = 5000;

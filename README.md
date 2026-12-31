@@ -68,7 +68,8 @@ and it shows a program guide (EPG).
   the file format.
 - The app keeps your position in each movie and each episode. On a series,
   **Play** starts the first episode that you did not see. The next episode can
-  start automatically.
+  start automatically. After the last special (season 0), the next episode is
+  the first one of the other seasons that you did not see.
 - You can set a movie, an episode, or a full season to **Watched**.
 - The app selects subtitle tracks and audio tracks in your languages
   automatically. In Settings, you can change **Subtitle size**, **Subtitle
@@ -160,6 +161,10 @@ have. You can use it with no EPG URL.
 2. Type the URL of the `.m3u` or `.m3u8` playlist.
 3. Optional: to get program data, type the URL of an XMLTV file.
 4. Select **Save Playlist**.
+
+The app finds the program data of a channel by its EPG ID, or by its name. For
+the name, the app ignores the picture quality, for example `HD`. All other parts
+of the name must be the same: `ESPN+` does not get the data of `ESPN`.
 
 ## Before you start
 

@@ -14,7 +14,7 @@ function app(stored) {
     currentPlaylistType = 'xtream';
     vodMode = 'series';
     _xt = {base: 'http://p', u: 'u', pw: 'p', user: 'u', pass: 'p'};
-    var reply;
+    var reply, realXtApi = xtApi;
     xtApi = async () => reply;
     var ep = (id, n, s) => ({
       id, episode_num: n, season: s, title: '', info: {duration_secs: 2400}
@@ -75,6 +75,49 @@ test('season 0: the next episode plays and the series stays in progress',
            `buildVodCard(continueWatchingItems('series')[0]).innerHTML`);
        assert.match(card, /S0 E2 · /);
      });
+
+/** Sets the seasons (their indexes) to Watched, then plays the last special. */
+const LAST_SPECIAL = (seasons) => `(() => {
+  const s = vodNav.detail.info.seasons;
+  for (const i of [${seasons}]) setSeasonWatched(show, s[i], s, true);
+  playEp(0, 1);
+  videoPlayer.currentTime = 2400;
+  onVodEnded();
+})()`;
+
+test('after the last special, a complete series stays complete', async () => {
+  const {run} = app();
+  run(SPECIALS);
+  await run('openVodItem(show)');
+  run(LAST_SPECIAL('1, 2'));
+  assert.strictEqual(run('vodNextVisible()'), false);
+  assert.strictEqual(run('vodPlay.active'), false);
+  assert.strictEqual(run(`continueWatchingItems('series').length`), 0);
+  // Also when the series information is not in the cache, and after a mark
+  run('seriesInfoCache.clear()');
+  assert.strictEqual(run(`continueWatchingItems('series').length`), 0);
+  run(`{ const s = vodNav.detail.info.seasons;
+    setEpisodeWatched(show, s[0].episodes[1], s, true); }`);
+  assert.strictEqual(run(`continueWatchingItems('series').length`), 0);
+});
+
+test('after the last special, the first unwatched episode comes', async () => {
+  const {run} = app();
+  run(SPECIALS);
+  await run('openVodItem(show)');
+  run(LAST_SPECIAL('1'));
+  assert.strictEqual(run('vodPlay.nextEp.ep.id'), '3');
+  assert.strictEqual(run('vodPlay.nextEp.season'), 2);
+  assert.strictEqual(run(`continueWatchingItems('series')[0]._next.id`), '3');
+  run('stopVodPlayback(true)');
+  assert.strictEqual(run('playLabel()'), '▶ Play S2 E1');
+  // With nothing watched, it is S1 E1. An episode of season 1 has no change:
+  // the next one comes, also when it is watched.
+  run(`vodProgress = {}; ${LAST_SPECIAL('')}`);
+  assert.strictEqual(run('vodPlay.nextEp.ep.id'), '1');
+  run(`stopVodPlayback(false); ${LAST_SPECIAL('2')}; playEp(1, 1)`);
+  assert.strictEqual(run('nextEpisode().ep.id'), '3');
+});
 
 test('an old entry with the season null becomes season 0', () => {
   const e = {
@@ -233,5 +276,92 @@ test('Back from Search all takes the focus from the search box', async () => {
   run(`focusVodSearch(); vodNav.query = 'x'; applyVodSearch()`);
   assert.strictEqual(run('document.activeElement.id'), 'vodSearchInput');
 });
+
+test('a title that is a number: search, A-Z, and Favorites', async () => {
+  const fav = (id, name) =>
+      ({kind: 'movie', id, name, icon: '', catId: '1', added: 0});
+  const {run} = app({
+    iptv_vod_favorites: JSON.stringify(
+        {[KEY]: {movies: {1: fav('1', 1917), 2: fav('2', 'Alien')}, series: {}}})
+  });
+  run(`vodMode = 'movies'; vodCats = [];
+    reply = [{stream_id: 1, name: 1917}, {stream_id: 2, name: 'Alien'}];`);
+  const items = await run(`loadVodCategory('movies', '1')`);
+  assert.strictEqual(items[0].name, '1917');
+  run(`vodAll = vodByCat.get('1'); vodRecent = []`);
+  assert.strictEqual(run(`vodSearchItems(vodAll, 'ali').length`), 1);
+  assert.strictEqual(run(`vodSearchItems(vodAll, '191')[0].name`), '1917');
+  assert.strictEqual(
+      run(`vodSortItems(vodAll, 'az').map(m => m.name).join()`), '1917,Alien');
+  assert.strictEqual(
+      run('vodFavItems().map(m => m.name).join()'), '1917,Alien');
+  run('renderVodHome()');
+  assert.strictEqual(run('normSeries({series_id: 1, name: 24}).name'), '24');
+  run(`vodCats = null; reply = [{category_id: 1, category_name: 2025}]`);
+  await run(`loadVodCats('movies')`);
+  assert.strictEqual(run('vodCats[0].name'), '2025');
+});
+
+/** The app with a provider that is `answer`, and with short time limits. */
+function network(answer) {
+  const {ctx, run} = app();
+  ctx.setTimeout = setTimeout;
+  ctx.clearTimeout = clearTimeout;
+  ctx.fetch = answer;
+  run(`xtApi = realXtApi; vodMode = 'movies';
+    vodCats = [{id: '1', name: 'A', adult: false}];
+    NET_DOWNLOAD_MS = 60; NET_DETAILS_MS = 60;`);
+  return run;
+}
+/** A request with no answer. It stops only when the app aborts it. */
+const noAnswer = (url, init) => new Promise((_, reject) => {
+  if (init && init.signal)
+    init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+});
+const within = (p, ms) => Promise.race([
+  p, new Promise((_, no) => setTimeout(() => no(new Error('no end')), ms))
+]);
+
+test('a catalog request with no answer stops, and the next one is good',
+     async () => {
+       let answer = noAnswer;
+       const run = network((...a) => answer(...a));
+       const first = run(`openVodList('all')`);
+       assert.strictEqual(run('vodNav.loading'), true);
+       await within(first, 1000);
+       assert.strictEqual(run('vodNav.loading'), false);
+       assert.match(
+           run(`document.getElementById('vodEmpty').textContent`),
+           /Could not load: the server does not answer/);
+       answer = async () => new Response('[{"stream_id": 1, "name": "A"}]');
+       await within(run(`openVodList('all')`), 1000);
+       assert.strictEqual(run('vodNav.items.length'), 1);
+     });
+
+test('a large catalog that comes slowly does not stop', async () => {
+  const parts = ['[{"stream_id": 1, ', '"name": "A"}', ', {"stream_id"',
+    ': 2, "name": "B"', '}', ']'];
+  const run = network(async (url, {signal}) => new Response(new ReadableStream({
+    async start(ctl) {
+      signal.addEventListener('abort', () => ctl.error(new Error('aborted')));
+      for (const p of parts) {
+        await new Promise((r) => setTimeout(r, 25));
+        ctl.enqueue(new TextEncoder().encode(p));
+      }
+      ctl.close();
+    }
+  })));
+  assert.strictEqual(
+      (await within(run(`loadVodAll('movies')`), 2000)).length, 2);
+  assert.strictEqual(
+      (await within(run(`loadVodCategory('movies', '1')`), 2000)).length, 2);
+});
+
+test('the details page shows an error when the server does not answer',
+     async () => {
+       const run = network(noAnswer);
+       await within(run('openVodItem(show)'), 1000);
+       assert.match(run('vodNav.detail.error'), /does not answer/);
+     });
 
 runTests();

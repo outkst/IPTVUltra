@@ -33,7 +33,8 @@ test('the versions of 1 channel stay versions', () => {
          ['US: ESPN HD', 'US: ESPN ᵁᴴᴰ ³⁸⁴⁰ᴾ'], ['US: ESPN', 'US: ESPN ʀᴀᴡ'],
          ['US: ESPN (D)', 'US: ESPN (H)'], ['TNT', 'TNT (60FPS)'],
          ['RTL HD', 'RTL HD+'], ['Canal+ HD', 'Canal⁺ FHD'],
-         ['RU| Матч ТВ', 'RU| Матч ТВ HD'], ['⚽️ Sport 1', 'Sport 1 HD']])
+         ['RU| Матч ТВ', 'RU| Матч ТВ HD'], ['⚽️ Sport 1', 'Sport 1 HD'],
+         ['BBC One', 'BBC One (720p) [Not 24/7]']])
     assert.strictEqual(sameChannel(run, a, b), true, `${a} / ${b}`);
 });
 
@@ -103,6 +104,77 @@ test('a favorite does not go to a channel that is not certain', () => {
   assert.strictEqual(run('[...favoriteIds].join()'), 'u:http://h/1');
 });
 
+test('Recent, the last channel, and the quality follow to a new URL', () => {
+  const {run, store} = boot();
+  const list = (t) =>
+      [ch('A', `http://h/1?t=${t}`), ch('ESPN HD', `http://h/2?t=${t}`, 'e'),
+       ch('ESPN FHD', `http://h/3?t=${t}`, 'e'), ch('B', `http://h/4?t=${t}`)];
+  run(`_activePlaylistKey = 'm:http://h/list'; currentPlaylistType = 'm3u';
+    channels = ${JSON.stringify(list('a'))};
+    buildChannelIndexMap();
+    for (const i of [3, 0, 2]) {
+      lastChannelIndex = currentChannelIndex;
+      currentChannelIndex = i;
+      noteRecentChannel(channels[i]);
+      noteSelectedChannel();
+    }
+    currentChannelIndex = lastChannelIndex = -1;
+    _streamTech['m:other|u:http://h/3?t=a'] = {w: 1, h: 1, fps: 1, at: 1};
+    _streamTech['m:http://h/list|u:http://h/3?t=a'] =
+        {w: 1920, h: 1080, fps: 60, at: 2};
+    _streamTech['m:http://h/list|u:http://gone/'] = {w: 1, h: 1, fps: 1, at: 3};
+    replaceChannelList(${JSON.stringify(list('b'))});`);
+  assert.strictEqual(
+      run('recentChannels().map(c => c.name).join()'), 'ESPN FHD,A,B');
+  const ps = JSON.parse(store.iptv_playlist_state)['m:http://h/list'];
+  assert.strictEqual(ps.lastChannel.url, 'http://h/3?t=b');
+  assert.strictEqual(ps.prevChannel.url, 'http://h/1?t=b');
+  assert.strictEqual(run('bestVersionOf(1)'), 2);
+  assert.deepStrictEqual(Object.keys(JSON.parse(store.iptv_stream_tech)), [
+    'm:other|u:http://h/3?t=a', 'm:http://h/list|u:http://h/3?t=b',
+    'm:http://h/list|u:http://gone/'
+  ]);
+});
+
+test('Recent and the last channel stay after an Xtream password change', () => {
+  const {run} = boot();
+  const load = (pass) => run(`channels = ['HD', 'FHD', 'B'].map((name, i) => (
+      {name, tvgId: i < 2 ? 'e' : '', group: 'G', streamId: i + 1,
+       url: 'http://h/live/u/${pass}/' + (i + 1) + '.m3u8'}));
+    channelIndexMap = new Map();
+    buildChannelIndexMap();`);
+  run(`_activePlaylistKey = 'x:http://h|u'; currentPlaylistType = 'xtream'`);
+  load('old');
+  run(`noteRecentChannel(channels[2]); noteRecentChannel(channels[1]);
+    lastChannelIndex = 2; currentChannelIndex = 1; noteSelectedChannel();
+    currentChannelIndex = lastChannelIndex = -1;`);
+  load('new');
+  assert.strictEqual(run('recentChannels().map(c => c.name).join()'), 'FHD,B');
+  run(`var played = -1; selectChannel = (i) => {
+    played = currentChannelIndex = i;
+  }; selectInitialChannel()`);
+  assert.strictEqual(run('played'), 1);
+  assert.strictEqual(run('lastChannelIndex'), 2);
+  // 1 entry for 1 channel
+  run('noteRecentChannel(channels[1])');
+  assert.strictEqual(
+      run('getPlaylistState(_activePlaylistKey).recent.length'), 2);
+});
+
+test('a saved search finds the program of an event with no tvg-id', () => {
+  const {run} = boot();
+  const t = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+  const name = `Pitt vs WVU start:${t(Date.now() - 6e5)} stop:${
+      t(Date.now() + 6e5)}`;
+  run(`channels = [{name: 'Pitt TV', tvgId: '', group: 'G', url: 'http://h/0'},
+      {name: ${JSON.stringify(name)}, tvgId: '', group: 'PPV',
+       url: 'http://h/1'}];
+    buildChannelIndexMap();
+    var m = ssMatch(ssCompile(['Pitt']), 1);`);
+  assert.strictEqual(run('m.nowCount'), 1);
+  assert.strictEqual(run('m.result[0] === channels[1]'), true);
+});
+
 test('an open list refreshes after 6 h, and waits 30 min after a failure',
      () => {
        const {run, intervals} = boot();
@@ -163,6 +235,34 @@ test('a deleted playlist leaves no URL with a password and no cache', () => {
     // The favorites stay
     assert.match(h.store.iptv_playlist_state, /u:x/);
   }
+});
+
+test('a deleted Xtream playlist leaves no password in the storage', () => {
+  const ref = (n) => ({url: `http://h/live/bob/SECRET/${n}.m3u8`, tvgId: ''});
+  const tech = {w: 1, h: 1, fps: 1, at: 1};
+  const h = boot({
+    iptv_playlists: JSON.stringify([
+      {type: 'xtream', url: 'http://h/', username: 'bob', password: 'SECRET'},
+      {name: 'B', url: 'http://h/b.m3u'}
+    ]),
+    iptv_playlist_state: JSON.stringify({
+      'x:http://h|bob': {
+        favs: ['s:7'], startGroup: 'all', recent: [ref(1)], lastChannel: ref(1),
+        prevChannel: ref(2)
+      },
+      'm:http://h/b.m3u': {recent: [{url: 'http://b/1', tvgId: ''}]}
+    }),
+    iptv_stream_tech:
+        JSON.stringify({'x:http://h|bob|s:1': tech, 'm:http://h/b.m3u|u:b': tech})
+  });
+  h.run('loadSavedPlaylists(); removePlaylist(0)');
+  assert.doesNotMatch(JSON.stringify(h.store), /SECRET/);
+  assert.deepStrictEqual(JSON.parse(h.store.iptv_playlist_state), {
+    'x:http://h|bob': {favs: ['s:7'], startGroup: 'all'},
+    'm:http://h/b.m3u': {recent: [{url: 'http://b/1', tvgId: ''}]}
+  });
+  assert.deepStrictEqual(
+      JSON.parse(h.store.iptv_stream_tech), {'m:http://h/b.m3u|u:b': tech});
 });
 
 runTests();

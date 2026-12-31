@@ -218,9 +218,9 @@ function noteSelectedChannel() {
   const ps = getPlaylistState(_activePlaylistKey);
   const sel = channels[_bestFrom] || channels[currentChannelIndex];
   if (!sel) return;
-  ps.lastChannel = {url: sel.url, tvgId: sel.tvgId || ''};
+  ps.lastChannel = savedChannelRef(sel);
   const prev = channels[lastChannelIndex];
-  if (prev) ps.prevChannel = {url: prev.url, tvgId: prev.tvgId || ''};
+  if (prev) ps.prevChannel = savedChannelRef(prev);
   savePlaylistState();
 }
 // True while the live stream plays with no error: a selection of the channel
@@ -743,6 +743,7 @@ function goToHomeScreen() {
   epgIdMap.clear();
   epgLoading = false;
   _epgLoadedAt = 0;
+  _epgNameMap = null;
   currentEpgUrl = '';
   xmltvSetSource('');
   // The closure of the M3U list holds the old channels. An Xtream playlist

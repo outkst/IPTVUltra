@@ -93,6 +93,49 @@ test(
       assert.strictEqual(app.stores.playlists.get(KEY).at, 0);
     });
 
+/**
+ * The app with stub timers. `load` starts the playlist. `net` also gets the
+ * time of the app.
+ */
+async function loaded(net, load, now = Date.parse('2026-12-31T12:00:00Z')) {
+  const app = loadApp(
+      {now, fetch: (url, init) => net(url, init, app.run('Date.now()'))});
+  app.run(`void ${load}`);
+  for (let i = 0; i < 60; i++) await app.tick(200);
+  return app;
+}
+const minutes = async (app, n) => {
+  for (let i = 0; i < n; i++) await app.tick(60000);
+};
+
+test(
+    'after a failed category request, the open app loads the groups soon',
+    async () => {
+      const net = {cats: () => reply('x', 502), log: []};
+      const app = await loaded(
+          provider(net), `loadXtreamPlaylist('http://p', 'u', 'pw', '')`);
+      const groups = () => app.run(`channels.map(c => c.group).join()`);
+      assert.strictEqual(groups(), ',');
+      // A refresh with the same failure
+      await minutes(app, 2);
+      assert.strictEqual(groups(), ',');
+      delete net.cats;
+      await minutes(app, 35);
+      assert.strictEqual(groups(), 'Shows,News');
+      const n = net.log.length;
+      await minutes(app, 60);
+      assert.strictEqual(
+          net.log.slice(n).filter(u => /get_live_streams/.test(u)).length, 0);
+    });
+
+test('a provider with no categories gets no request each 30 min', async () => {
+  const net = {cats: () => reply([]), log: []};
+  const app = await loaded(
+      provider(net), `loadXtreamPlaylist('http://p', 'u', 'pw', '')`);
+  await minutes(app, 120);
+  assert.strictEqual(net.log.filter(u => /get_live_streams/.test(u)).length, 1);
+});
+
 test('numbers in the name and the EPG id become text', async () => {
   const net = {over: {epg_channel_id: 10035, name: 360}};
   const app = await xtream(net);
@@ -169,13 +212,15 @@ test('Base64 titles in each script, and with no letter', () => {
   for (const t
            of ['1923', '24', '9-1-1', '300', 'News', 'E!', 'Новости', 'الأخبار',
                '新聞', 'Ειδήσεις', 'Café Olé', 'M*A*S*H', 'Line 1\r\nLine 2',
-               'A long description with 1 bad\u0002 character in the text.'])
+               'A long description with 1 bad\u0002 character in the text.',
+               'N/A', 'S1:', '(R)', 'A+E', 'CNN\n', 'HBO\r\n', 'ESPN2\n'])
     assert.strictEqual(decode(b64(t)), t);
   assert.strictEqual(decode(b64('Café Olé', 'latin1')), 'Café Olé');
   assert.strictEqual(decode(b64('¿Qué pasó?', 'latin1')), '¿Qué pasó?');
   for (const t
            of ['1923', '2024', 'News', 'Kids', 'Football', 'Seinfeld',
-               'Survivor', 'Simpsons', 'Hannibal', ''])
+               'Survivor', 'Simpsons', 'Hannibal', 'ESPN', 'FOX8', 'HGTV',
+               'SULLIVAN', 'WEEK', ''])
     assert.strictEqual(decode(t), t);
 });
 
@@ -313,6 +358,121 @@ test(
       assert.strictEqual(now(app, 1), 'Back');
       await app.tick(60 * 60000);
       assert.strictEqual(tries, 4);
+    });
+
+const xmlFile = (t, names) => '<tv>' +
+    names
+        .map(
+            (n, i) => `<channel id="x${i}"><display-name>${
+                n}</display-name></channel>`)
+        .join('') +
+    names
+        .map(
+            (n, i) => `<programme start="${xmlTime(t - HOUR)}" stop="${
+                xmlTime(t + 5 * HOUR)}" channel="x${i}"><title>Show of ${
+                n}</title></programme>`)
+        .join('') +
+    '</tv>';
+const m3uFile = (names, group = 'G', query = '') => '#EXTM3U\n' +
+    names
+        .map(
+            (n, i) => `#EXTINF:-1 group-title="${group}",${n}\nhttp://p/${
+                i}.ts${query}\n`)
+        .join('');
+const LOAD_M3U = `loadM3UFromUrl('http://p/list.m3u', 'http://p/epg.xml')`;
+
+test(
+    'M3U guide by name: it stays when a refresh changes the stream URLs',
+    async () => {
+      let token = 1, names = ['BBC One HD'], epg = 0;
+      const app = await loaded(async (url, init, t) => {
+        if (!/epg/.test(url))
+          return reply(m3uFile(names, 'UK', `?token=${token}`));
+        epg++;
+        return reply(xmlFile(t, ['BBC One', 'BBC Two']));
+      }, LOAD_M3U);
+      assert.strictEqual(now(app, 0), 'Show of BBC One');
+      token = 2;
+      names = ['BBC One HD', 'BBC Two'];
+      const n = epg;
+      app.run('void refreshPlaylistInBackground(true)');
+      for (let i = 0; i < 10; i++) await app.tick(100);
+      assert.match(app.run('channels[0].url'), /token=2/);
+      assert.strictEqual(epg, n);
+      assert.strictEqual(now(app, 0), 'Show of BBC One');
+      // Also a channel that is new in the list
+      assert.strictEqual(now(app, 1), 'Show of BBC Two');
+      app.run('goToHomeScreen()');
+      assert.strictEqual(app.run('_epgNameMap'), null);
+    });
+
+test('M3U guide by name: a different channel gets no guide', async () => {
+  const names = [
+    'US: ESPN+ HD', 'FOX (KTTV)', 'RU| Матч ТВ 1', 'US: ESPN FHD',
+    'FOX (KDKA) HD', 'RU| Первый 1 HD', 'BBC One (1080p) [Not 24/7]'
+  ];
+  const app = await loaded(
+      async (url, init, t) => reply(
+          /epg/.test(url) ?
+              xmlFile(
+                  t, ['US: ESPN', 'FOX (KDKA)', 'RU| Первый 1', 'BBC One']) :
+              m3uFile(names)),
+      LOAD_M3U);
+  assert.deepStrictEqual(names.map((_, i) => now(app, i)), [
+    null, null, null, 'Show of US: ESPN', 'Show of FOX (KDKA)',
+    'Show of RU| Первый 1', 'Show of BBC One'
+  ]);
+  // The channels do not become versions of each other through the id
+  assert.strictEqual(app.run('alternateSources(3).length'), 0);
+  // An id that an earlier version of the app put in the cache
+  app.run(`channels[0].tvgId = 'x0'; channels[0].tvgIdFromName = true;
+    applyEpgNameFallback(_epgNameMap)`);
+  assert.strictEqual(now(app, 0), null);
+  assert.strictEqual(app.run('alternateSources(3).length'), 0);
+});
+
+test(
+    'M3U with no EPG URL: the program of an event name starts and stops',
+    async () => {
+      const app = await loaded(
+          async () => reply(m3uFile(
+              ['A vs B start:2026-12-31 18:00:00 stop:2026-12-31 20:00:00'])),
+          `loadM3UFromUrl('http://p/list.m3u', '')`,
+          Date.parse('2026-12-31T17:55:00Z'));
+      const panel = app.document.getElementById('epgNowNext');
+      assert.match(panel.innerHTML, />NEXT</);
+      await minutes(app, 60);
+      assert.match(panel.innerHTML, />NOW</);
+      await minutes(app, 120);
+      assert.strictEqual(panel.style.display, 'none');
+    });
+
+test(
+    'M3U XMLTV: a new try after a failure shows no message until it is good',
+    async () => {
+      let ok = false;
+      const app = await loaded(
+          async (url, init, t) => !/epg/.test(url) ?
+              reply(m3uFile(['BBC One'])) :
+              ok ? reply(xmlFile(t, ['BBC One'])) :
+                   reply('x', 404),
+          `(() => {
+            globalThis.toasts = [];
+            const show = showEPGToast;
+            showEPGToast = (m, type, label) => {
+              if (!label) toasts.push(type);
+              show(m, type, label);
+            };
+            ${LOAD_M3U};
+          })()`);
+      assert.strictEqual(app.run('toasts.join()'), 'loading,error');
+      await minutes(app, 120);
+      assert.ok(app.run('_epgM3uTries') > 4);
+      assert.strictEqual(app.run('toasts.join()'), 'loading,error');
+      ok = true;
+      await minutes(app, 31);
+      assert.strictEqual(app.run('toasts.join()'), 'loading,error,success');
+      assert.strictEqual(now(app, 0), 'Show of BBC One');
     });
 
 test('the EPG timezone is correct on the days of a DST change', () => {

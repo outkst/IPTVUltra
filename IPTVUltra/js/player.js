@@ -643,21 +643,10 @@ function nextEpisode() {
     return ep && ep.id === vodPlay.ep.id;
   });
   if (si < 0) return null;
-  const eps = vodPlay.seasons[si].episodes;
-  if (vodPlay.epIdx + 1 < eps.length)
-    return {
-      season: vodPlay.season,
-      epIdx: vodPlay.epIdx + 1,
-      ep: eps[vodPlay.epIdx + 1]
-    };
-  for (let j = si + 1; j < vodPlay.seasons.length; j++)
-    if (vodPlay.seasons[j].episodes.length)
-      return {
-        season: vodPlay.seasons[j].num,
-        epIdx: 0,
-        ep: vodPlay.seasons[j].episodes[0]
-      };
-  return null;
+  const n = nextEpisodePos(vodPlay.seasons, si, vodPlay.epIdx, vodPlay.item.id);
+  if (!n) return null;
+  const s = vodPlay.seasons[n.si];
+  return {season: s.num, epIdx: n.ei, ep: s.episodes[n.ei]};
 }
 function onVodEnded() {
   if (!vodPlay.active) {

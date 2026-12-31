@@ -70,19 +70,13 @@ function selectInitialChannel() {
   if (!channels.length) return;
   const ps = _activePlaylistKey ? getPlaylistState(_activePlaylistKey) : null;
   if (ps && ps.resume !== false && ps.lastChannel) {
-    let idx = chanIndexByUrl(ps.lastChannel.url);
-    if (idx === undefined) idx = -1;
-    if (idx < 0 && ps.lastChannel.tvgId)
-      idx = channels.findIndex(c => c.tvgId === ps.lastChannel.tvgId);
+    const idx = savedChannelIndex(ps.lastChannel);
     if (idx >= 0) {
       const prev = ps.prevChannel;
       selectChannel(idx);
       // The previous channel of the last session (long press of OK, Red)
       if (prev && lastChannelIndex < 0) {
-        let p = chanIndexByUrl(prev.url);
-        if (p === undefined) p = -1;
-        if (p < 0 && prev.tvgId)
-          p = channels.findIndex(c => c.tvgId === prev.tvgId);
+        const p = savedChannelIndex(prev);
         if (p >= 0 && !isPlayingIdx(p)) lastChannelIndex = p;
       }
       if (epgMode) {

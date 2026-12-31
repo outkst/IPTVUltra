@@ -20,13 +20,14 @@ ShakaError.Code = {BAD_HTTP_STATUS: 1001, HTTP_ERROR: 1002, TIMEOUT: 1003,
   QUOTA_EXCEEDED_ERROR: 3017, HLS_PLAYLIST_HEADER_MISSING: 4015};
 class Net {
   registerRequestFilter() {}
-  registerResponseFilter() {}
+  registerResponseFilter(f) { this.onResponse = f; }
 }
 Net.RequestType = {MANIFEST: 0, SEGMENT: 1};
 var loads = [], texts = [], audios = [];
 var shaka = {
   polyfill: {installAll() {}},
-  util: {Error: ShakaError, StringUtils: {}},
+  util: {Error: ShakaError, StringUtils:
+      {fromUTF8: (d) => d, toUTF8: (d) => d}},
   text: {NativeTextDisplayer: class { setTextVisibility() {} }},
   net: {NetworkingEngine: Net},
   Player: class {
@@ -155,6 +156,33 @@ test(
       await app.fire(REFRESH_ERROR);
       assert.strictEqual(app.run('loads.length'), loads + 1);
     });
+
+test('a paused live channel stays paused when the relay restarts', async () => {
+  const app = await setup();
+  app.run('selectChannel(0)');
+  await app.flush();
+  const refresh = async (seq) => {
+    app.run(`var res = {uri: 'http://r/x.m3u8', data: '#EXTM3U\\n' +
+            '#EXT-X-MEDIA-SEQUENCE:${seq}\\n#EXTINF:10,\\n/s${seq}.ts\\n'};
+          _shakaPlayer.net.onResponse(0, res)`);
+    await app.flush();
+    return app.run('res.data');
+  };
+  const good = await refresh(500);
+  const loads = app.run('loads.length');
+  app.video.currentTime = 300;
+  app.video.pause();
+  for (const seq of [0, 1, 2]) assert.strictEqual(await refresh(seq), good);
+  assert.strictEqual(app.video.paused, true);
+  assert.strictEqual(app.video.currentTime, 300);
+  assert.strictEqual(app.run('loads.length'), loads);
+  // After you resume, the channel starts again at the next refresh
+  app.video.play();
+  await refresh(3);
+  assert.strictEqual(app.run('loads.length'), loads + 1);
+  await refresh(4);
+  assert.strictEqual(app.run('loads.length'), loads + 1);
+});
 
 /** Selects a row of the tracks menu. */
 const pick = (app, cond) => app.run(`livePlayer.active = true;

@@ -24,7 +24,13 @@ for (const k in vodProgress) {
     e.season = 0;
     e.lastOfSeries = false;
   }
+  // Until 3.18, a server that sends a number gave a name that was a number
+  if (e && typeof e.name === 'number') e.name = String(e.name);
 }
+for (const k in vodFavs)
+  for (const b of Object.values(vodFavs[k] || {}))
+    for (const it of Object.values(b || {}))
+      if (it && typeof it.name === 'number') it.name = String(it.name);
 const VOD_NEXT_COUNTDOWN = 10;
 let vodGrid = {cols: VOD_COLS, cardW: 0, rowH: 0, total: 0};
 const vodGridRows = new Map();  // rowIdx -> element
@@ -68,23 +74,31 @@ function el(tag, cls, html) {
   return d;
 }
 
-function xtApi(action, params) {
+/**
+ * Sends a request to the Xtream API. A request that gets no data in `ms` stops
+ * with an error. A long answer does not stop while its data comes (netText).
+ * @param {string} action
+ * @param {!Object=} params
+ * @param {number=} ms The time limit of netFetch.
+ * @return {!Promise<*>} The JSON data.
+ */
+function xtApi(action, params, ms = NET_DOWNLOAD_MS) {
   if (!_xt) return Promise.reject(new Error('No Xtream playlist loaded'));
   let url = `${_xt.base}/player_api.php?username=${_xt.u}&password=${
       _xt.pw}&action=${action}`;
   for (const k in params || {})
     if (params[k] !== undefined && params[k] !== null)
       url += `&${k}=${encodeURIComponent(params[k])}`;
-  return fetch(url).then(r => {
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
-  });
+  return netFetch(url, ms, (r, kick) => {
+           if (!r.ok) throw new Error(`HTTP ${r.status}`);
+           return netText(r, kick);
+         }).then(text => JSON.parse(text));
 }
 function normMovie(s) {
   return {
     kind: 'movie',
     id: String(s.stream_id),
-    name: s.name || 'Untitled',
+    name: String(s.name || 'Untitled'),  // a server can send a number
     icon: s.stream_icon || '',
     rating: parseFloat(s.rating) || 0,
     added: (parseInt(s.added) || 0) * 1000,
@@ -246,7 +260,7 @@ function normSeries(s) {
   return {
     kind: 'series',
     id: String(s.series_id),
-    name: s.name || 'Untitled',
+    name: String(s.name || 'Untitled'),
     icon: s.cover || '',
     rating: parseFloat(s.rating) || 0,
     added: (parseInt(s.last_modified) || 0) * 1000,
@@ -299,7 +313,7 @@ async function loadVodCats(mode) {
   const cats = Array.isArray(raw) ?
       raw.map(c => ({
                 id: String(c.category_id),
-                name: c.category_name || '',
+                name: String(c.category_name || ''),
                 adult: isAdultName(c.category_name)
               })) :
       [];
@@ -334,11 +348,14 @@ function loadVodAll(mode) {
   if (_vodAllLoading[mode]) return _vodAllLoading[mode];
   const xt = _xt;
   const p = (async () => {
-    const resp = await fetch(
+    // The limit is for a time with no data: a large catalog can take longer
+    const text = await netFetch(
         `${xt.base}/player_api.php?username=${xt.u}&password=${xt.pw}&action=${
-            mode === 'movies' ? 'get_vod_streams' : 'get_series'}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const text = await resp.text();
+            mode === 'movies' ? 'get_vod_streams' : 'get_series'}`,
+        NET_DOWNLOAD_MS, (r, kick) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return netText(r, kick);
+        });
     await new Promise(r => setTimeout(r, 0));
     const raw = JSON.parse(text);
     if (!Array.isArray(raw)) throw new Error('the provider sent no list');
@@ -489,14 +506,6 @@ function setMovieWatched(item, info, on) {
   pruneVodProgress();
   saveJson('iptv_vod_progress', vodProgress);
 }
-function episodeIsLast(seasons, ep) {
-  for (let i = seasons.length - 1; i >= 0; i--) {
-    const eps = seasons[i].episodes;
-    if (!eps.length) continue;
-    return eps[eps.length - 1].id === ep.id;
-  }
-  return true;
-}
 function setEpisodeWatched(item, ep, seasons, on, noSave) {
   const key = progressKeyFor('episode', ep.id, item.id);
   // A mark on an episode before the newest entry of the series does not move
@@ -530,7 +539,7 @@ function setEpisodeWatched(item, ep, seasons, on, noSave) {
       epNum: ep.num,
       epTitle: ep.title,
       epId: ep.id,
-      lastOfSeries: episodeIsLast(seasons, ep)
+      lastOfSeries: !episodeAfter(seasons, ep.id, item.id)
     };
   }
   if (noSave) return;
@@ -560,14 +569,39 @@ function setSeasonWatched(item, season, seasons, on) {
   pruneVodProgress(`${_activePlaylistKey || '_'}|e:${item.id}:`);
   saveJson('iptv_vod_progress', vodProgress);
 }
+/**
+ * Finds the episode that comes after an episode. Season 0 (Specials) is first
+ * in the list, but it is not before season 1 in the story. Thus, after the last
+ * special comes the first episode of the other seasons that is not watched.
+ * @param {!Array<!Object>} seasons
+ * @param {number} si The index of the season.
+ * @param {number} ei The index of the episode in the season.
+ * @param {string} seriesId
+ * @return {?{si: number, ei: number}} The indexes, or null at the end.
+ */
+function nextEpisodePos(seasons, si, ei, seriesId) {
+  if (ei + 1 < seasons[si].episodes.length) return {si, ei: ei + 1};
+  const special = !(seasons[si].num > 0);
+  for (let sj = si + 1; sj < seasons.length; sj++) {
+    const eps = seasons[sj].episodes;
+    if (!eps.length) continue;
+    if (!special || !(seasons[sj].num > 0)) return {si: sj, ei: 0};
+    const ej = eps.findIndex(ep => {
+      const p = episodeProgress(seriesId, ep.id);
+      return !p || !p.watched;
+    });
+    if (ej >= 0) return {si: sj, ei: ej};
+  }
+  return null;
+}
 // The episode after the episode with the ID epId, or null.
-function episodeAfter(seasons, epId) {
-  let found = false;
-  for (const s of seasons)
-    for (const ep of s.episodes) {
-      if (found) return ep;
-      if (ep.id === epId) found = true;
-    }
+function episodeAfter(seasons, epId, seriesId) {
+  for (let si = 0; si < seasons.length; si++) {
+    const ei = seasons[si].episodes.findIndex(ep => ep.id === epId);
+    if (ei < 0) continue;
+    const n = nextEpisodePos(seasons, si, ei, seriesId);
+    return n ? seasons[n.si].episodes[n.ei] : null;
+  }
   return null;
 }
 function lastEpisodeEntry(seriesId) {
@@ -624,7 +658,7 @@ function continueWatchingItems(mode) {
     if (e.watched) {
       const info = seriesInfoCache.get(e.seriesId);
       if (info) {
-        next = episodeAfter(info.seasons, e.epId);
+        next = episodeAfter(info.seasons, e.epId, e.seriesId);
         if (!next) continue;
       }
     }
@@ -1282,7 +1316,7 @@ function refreshVodFocus() {
 async function getVodInfo(item) {
   if (vodInfoCache.has(item.id)) return vodInfoCache.get(item.id);
   const xt = _xt;
-  const raw = await xtApi('get_vod_info', {vod_id: item.id});
+  const raw = await xtApi('get_vod_info', {vod_id: item.id}, NET_DETAILS_MS);
   vodCheckPlaylist(xt);
   const i = (raw && raw.info) || {}, md = (raw && raw.movie_data) || {};
   const info = {
@@ -1344,7 +1378,8 @@ function providerExtras(i) {
 async function getSeriesInfo(item) {
   if (seriesInfoCache.has(item.id)) return seriesInfoCache.get(item.id);
   const xt = _xt;
-  const raw = await xtApi('get_series_info', {series_id: item.id});
+  const raw =
+      await xtApi('get_series_info', {series_id: item.id}, NET_DETAILS_MS);
   vodCheckPlaylist(xt);
   const i = (raw && raw.info) || {};
   const eps = (raw && raw.episodes) || {};
@@ -1453,7 +1488,8 @@ function closeVodDetails() {
   }
 }
 // Which episode "Play" should start for a series: resume the last one if
-// unfinished, else the episode after the last one watched, else the first
+// unfinished, else the episode after the last one watched (nextEpisodePos),
+// else the first
 // unwatched, else S1 E1. Season 0 (Specials) comes after the other seasons in
 // the search for the first unwatched episode.
 function seriesPlayTarget(item, info) {
@@ -1463,11 +1499,8 @@ function seriesPlayTarget(item, info) {
       const ei = info.seasons[si].episodes.findIndex(e => e.id === last.epId);
       if (ei < 0) continue;
       if (!last.watched) return {si, ei, resume: true};
-      if (ei + 1 < info.seasons[si].episodes.length)
-        return {si, ei: ei + 1, resume: false};
-      for (let sj = si + 1; sj < info.seasons.length; sj++)
-        if (info.seasons[sj].episodes.length)
-          return {si: sj, ei: 0, resume: false};
+      const n = nextEpisodePos(info.seasons, si, ei, item.id);
+      if (n) return {si: n.si, ei: n.ei, resume: false};
       break;  // finished the last episode: fall through to first unwatched
     }
   }

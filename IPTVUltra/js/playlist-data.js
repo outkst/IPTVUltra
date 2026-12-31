@@ -85,6 +85,9 @@ let NET_ANSWER_MS = 20 * 1000;  // the login and the EPG of 1 channel
 // The categories, a channel list, and an XMLTV file: the server can make a
 // large file before it sends the first data
 let NET_DOWNLOAD_MS = 120 * 1000;
+// The details of 1 movie or 1 series: the server can get them from a different
+// server, and a long series has many episodes
+let NET_DETAILS_MS = 60 * 1000;
 /**
  * Sends a request, and stops it when no data comes for `ms`.
  * @param {string} url
@@ -495,6 +498,9 @@ function replaceChannelList(parsed) {
         }
   }
   buildChannelIndexMap();
+  // The channels with a new URL and the new channels get their guide data by
+  // name, not only at the next XMLTV download
+  applyEpgNameFallback(_epgNameMap);
   if (currentPlaylistType === 'xtream') {
     _xtStreamIdByTvgId = new Map();
     for (const ch of parsed)
@@ -671,7 +677,7 @@ async function refreshPlaylistInBackground(force) {
     if (_activePlaylistKey !== key || !parsed || !parsed.length) return false;
     const changed =
         channelListSignature(parsed) !== channelListSignature(channels);
-    _playlistCacheAt = Date.now();
+    _playlistCacheAt = state.catsFailed ? 0 : Date.now();
     cachePut('playlists', key, {
       at: state.noCats ? 0 : _playlistCacheAt,
       type: currentPlaylistType,
@@ -778,12 +784,13 @@ function applyM3UChannels(parsed, url, epgUrl, fromCache) {
       if (_activePlaylistKey === key) selectInitialChannel();
     }, 500);
   // Start EPG load in background after playlist is ready
-  if (epgUrl)
-    setTimeout(() => {
-      if (_activePlaylistKey !== key) return;
-      startEpgTick();  // it also starts a new try when this download fails
-      epgM3uLoad(epgUrl);
-    }, 1500);
+  setTimeout(() => {
+    if (_activePlaylistKey !== key) return;
+    // The tick also starts a new try when the download fails. With no EPG URL,
+    // it updates the programs from the event names.
+    startEpgTick();
+    if (epgUrl) epgM3uLoad(epgUrl);
+  }, 1500);
 }
 async function loadM3UFromUrl(url, epgUrl = '') {
   if (isLoading) return;
@@ -795,6 +802,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
   epgData.clear();
   epgIdMap.clear();
   _epgLoadedAt = 0;
+  _epgNameMap = null;
   _epgM3uTries = 0;
   currentEpgUrl = epgUrl;
   setLoadSelectedButtonEnabled(false);

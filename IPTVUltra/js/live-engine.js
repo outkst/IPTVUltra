@@ -467,9 +467,19 @@ function shakaResponseFilter(player) {
         !_shakaRenditions.has(response.originalUri || uri);
     // The playlist of a catch-up (the provider archive) has an end
     const archive = !!catchup && catchup.url === url;
-    if (media && !archive && playlistRestarted(uri, text) &&
-        hlsRelayRestart(url))
-      return;
+    const seqBefore = _shakaSeq.get(uri);
+    if (media && !archive && playlistRestarted(uri, text)) {
+      // A paused channel with a picture stays (the same as
+      // shakaManifestFailed): Shaka Player gets the last good playlist, and the
+      // restart occurs at the first refresh after you resume.
+      const last = _hlsLastPlaylist.get(uri);
+      if (last && videoPlayer.paused && videoPlayer.readyState >= 2) {
+        _shakaSeq.set(uri, seqBefore);
+        response.data = SU.toUTF8(last);
+        return;
+      }
+      if (hlsRelayRestart(url)) return;
+    }
     const clean = archive ?
         text :
         text.replace(/^#EXT-X-(ENDLIST|PLAYLIST-TYPE:[A-Z]*)[ \t]*\r?$/gm, '');

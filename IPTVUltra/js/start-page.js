@@ -57,8 +57,9 @@ function addPlaylist(url, name, epgUrl) {
 /**
  * Removes the data that the app can get again for playlists that you deleted:
  * the last M3U URL and the last playlist (their text can have a password), the
- * channel list, and the guide data. The favorites and the settings of the
- * playlists stay.
+ * recent, last, and previous channels and the measured quality (their URLs can
+ * have a password), the channel list, and the guide data. The favorites and the
+ * settings of the playlists stay.
  * @param {!Array<!Object>} removed The deleted playlists.
  */
 function forgetPlaylists(removed) {
@@ -72,7 +73,19 @@ function forgetPlaylists(removed) {
       localStorage.removeItem(LAST_PLAYLIST_KEY);
   } catch (_) { /* storage unavailable */
   }
-  if (!keys.length || typeof IDBKeyRange === 'undefined') return;
+  if (!keys.length) return;
+  for (const k of keys) {
+    const ps = playlistState[k];
+    if (!ps) continue;
+    delete ps.recent;
+    delete ps.lastChannel;
+    delete ps.prevChannel;
+  }
+  savePlaylistState();
+  for (const t in _streamTech)
+    if (keys.some(k => t.startsWith(k + '|'))) delete _streamTech[t];
+  saveJson(STREAM_TECH_KEY, _streamTech);
+  if (typeof IDBKeyRange === 'undefined') return;
   cacheDeleteKeys('playlists', keys.concat(keys.map(k => 'xmltv|' + k)));
   cacheDeleteKeys(
       'epg', keys.map(k => IDBKeyRange.bound(k + '|', k + '|\uffff')));
