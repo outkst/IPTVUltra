@@ -165,7 +165,9 @@ have. You can use it with no EPG URL.
 
 You must have these items:
 
-- An LG TV with webOS.
+- An LG TV with webOS 23 or later. The app does not start on webOS 4 or
+  earlier. On webOS 5, webOS 6, and webOS 22, the app can start, but some
+  screens do not have the correct layout. There is no test on these TVs.
 - 1 of these 2 items:
   - The TV in Developer Mode.
   - A TV with root access and the Homebrew Channel.
@@ -222,6 +224,12 @@ python mock_server.py 3000   # Terminal 1: the mock provider and the app
 node e2e.js                  # Terminal 2: the end-to-end tests
 node load_order.js           # The sequence of the app scripts (no server)
 node unit/run.js             # The unit tests (no server, no browser)
+```
+
+The unit tests in `test/unit/` need only Node.js:
+
+```bash
+node test/unit/run.js
 ```
 
 For more information, see [`test/README.md`](test/README.md).

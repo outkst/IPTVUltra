@@ -66,7 +66,8 @@ function startVodPlayback(p) {
   vodPlay.key = key;
   vodPlay.item = p.item;
   vodPlay.ep = p.ep || null;
-  vodPlay.season = p.season || null;
+  // 0 is a season number (Specials)
+  vodPlay.season = p.season === undefined ? null : p.season;
   vodPlay.epIdx = p.epIdx;
   vodPlay.seasons = p.seasons || null;
   vodPlay.resumeAt = resumeAt;
@@ -636,7 +637,11 @@ function handleVodPlayerKey(e, up, down, left, right, enter) {
 }
 function nextEpisode() {
   if (vodPlay.kind !== 'episode' || !vodPlay.seasons) return null;
-  const si = vodPlay.seasons.findIndex(s => s.num === vodPlay.season);
+  // Provider data can have 2 seasons with the same number
+  const si = vodPlay.seasons.findIndex(s => {
+    const ep = s.num === vodPlay.season && s.episodes[vodPlay.epIdx];
+    return ep && ep.id === vodPlay.ep.id;
+  });
   if (si < 0) return null;
   const eps = vodPlay.seasons[si].episodes;
   if (vodPlay.epIdx + 1 < eps.length)

@@ -48,10 +48,10 @@ at that time, and the app stops at start-up.
 
 ## Unit tests
 
-`unit/run.js` runs each `*.test.js` file of the `unit/` directory. The tests
-load the app scripts in Node.js with small stubs of the page. No package is
-necessary. The `play-*` files examine the guide data, the channel list, and the
-live player.
+`node unit/run.js` runs each file `unit/*.test.js`. These tests need only
+Node.js. They load the app scripts with a stub of the page. Thus, they examine
+the functions of the app, but not the layout or the video. To run the tests
+with a different copy of the app, set `APP_DIR` to its directory.
 
 ## Mock server
 
