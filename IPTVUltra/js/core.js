@@ -99,6 +99,7 @@ const DEFAULT_SETTINGS = {
   subAuto: false,
   liveBuffer: 5,
   liveEngine: 'shaka',
+  xtreamStream: 'ts',
   autoNext: true,
   bestVersion: true,
   ppvEvents: 'hide',
@@ -120,6 +121,9 @@ const LIVE_BUFFER_OPTIONS = [
 // also reads E-AC-3 audio in MPEG-TS segments, which hls.js cannot read.
 const LIVE_ENGINE_OPTIONS =
     [{v: 'shaka', label: 'Shaka Player'}, {v: 'hls', label: 'hls.js'}];
+// How Shaka Player gets an Xtream live channel (see live-stream.js)
+const XTREAM_STREAM_OPTIONS =
+    [{v: 'ts', label: 'Continuous'}, {v: 'hls', label: 'Segments (HLS)'}];
 // Groups of event channels (PPV) whose names carry the event time: sort by
 // start time, optionally hide finished ones
 const PPV_EVENT_OPTIONS = [

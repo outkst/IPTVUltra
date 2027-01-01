@@ -7,88 +7,8 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {loadApp, test, runTests} = require('./play-harness');
+const {SHAKA} = require('./shaka-stub');
 
-// The parts of Shaka Player that live-engine.js uses. `loads` has each load.
-const SHAKA = `
-class ShakaError extends Error {
-  constructor(severity, category, code, ...data) {
-    super('shaka ' + code);
-    Object.assign(this, {severity, category, code, data});
-  }
-}
-ShakaError.Severity = {RECOVERABLE: 1, CRITICAL: 2};
-ShakaError.Category = {NETWORK: 1, MEDIA: 3, MANIFEST: 4, PLAYER: 7};
-ShakaError.Code = {BAD_HTTP_STATUS: 1001, HTTP_ERROR: 1002, TIMEOUT: 1003,
-  QUOTA_EXCEEDED_ERROR: 3017, HLS_PLAYLIST_HEADER_MISSING: 4015};
-class Net {
-  registerRequestFilter() {}
-  registerResponseFilter(f) { this.onResponse = f; }
-}
-Net.RequestType = {MANIFEST: 0, SEGMENT: 1};
-Net.PluginPriority = {APPLICATION: 3};
-Net.schemes = {};
-Net.registerScheme = (scheme, plugin) => Net.schemes[scheme] = plugin;
-class Operation {
-  constructor(promise, onAbort) { this.promise = promise; this.end = onAbort; }
-  async abort() { this.end(); }
-  static failed(e) {
-    const op = new Operation(Promise.reject(e), () => {});
-    op.promise.catch(() => {});
-    return op;
-  }
-}
-// The requests with no answer: {uri, aborted}
-var requests = [];
-const send = (uri) => {
-  const r = {uri, aborted: false};
-  requests.push(r);
-  return new Operation(new Promise(() => {}), () => r.aborted = true);
-};
-var loads = [], texts = [], audios = [], stats = {}, holdLoad = false;
-var shaka = {
-  polyfill: {installAll() {}},
-  util: {Error: ShakaError, AbortableOperation: Operation, StringUtils:
-      {fromUTF8: (d) => d, toUTF8: (d) => d}},
-  text: {NativeTextDisplayer: class { setTextVisibility() {} }},
-  net: {NetworkingEngine: Net,
-      HttpFetchPlugin: {isSupported: () => true, parse: send}},
-  Player: class {
-    constructor() { this.on = {}; this.net = new Net(); this.media = null; }
-    static isBrowserSupported() { return true; }
-    configure(c) { this.config = c; }
-    getConfiguration() {
-      return {abr: Object.assign({defaultBandwidthEstimate: 1e6},
-          this.config.abr), streaming: {bufferingGoal: 1}};
-    }
-    getStats() { return stats; }
-    addEventListener(t, f) { (this.on[t] = this.on[t] || []).push(f); }
-    fire(t, detail) { (this.on[t] || []).forEach(f => f({detail})); }
-    getNetworkingEngine() { return this.net; }
-    getMediaElement() { return this.media; }
-    async attach(v) { this.media = v; }
-    async load(url, start) {
-      loads.push({url, start});
-      if (holdLoad) await Net.schemes.http(url).promise;
-      texts.forEach(t => t.active = false);
-      audios.forEach((t, i) => t.active = i === 0);
-      Object.assign(this.media, {readyState: 4, currentTime: start || 0,
-        paused: false});
-      this.media.attrs.src = 'blob:x';
-    }
-    async detach() {
-      Object.assign(this.media, {readyState: 0, currentTime: 0});
-      delete this.media.attrs.src;
-      this.media = null;
-    }
-    isBuffering() { return false; }
-    getTextTracks() { return texts; }
-    getAudioTracks() { return audios; }
-    getVariantTracks() { return []; }
-    selectTextTrack(t) { texts.forEach(x => x.active = x === t); }
-    selectAudioTrack(t) { audios.forEach(x => x.active = x === t); }
-    seekRange() { return {start: 0, end: 0}; }
-  }
-};`;
 const NETWORK_ERROR =
     `new ShakaError(2, 1, 1001, 'http://p/seg.ts', 502, '', {}, 1)`;
 const REFRESH_ERROR =
@@ -98,7 +18,9 @@ const REFRESH_ERROR =
 async function setup() {
   const app = loadApp({now: Date.parse('2026-12-31T20:00:00Z')});
   app.run(SHAKA);
-  app.run(`_xt = {base: 'http://p', user: 'u', pass: 'p', u: 'u', pw: 'p',
+  // These tests are for HLS. live-stream.test.js has the continuous stream.
+  app.run(`settings.xtreamStream = 'hls';
+    _xt = {base: 'http://p', user: 'u', pass: 'p', u: 'u', pw: 'p',
       epgOffsetMin: 0};
     currentPlaylistType = 'xtream';
     channels = [

@@ -352,8 +352,26 @@ function settingsRows() {
         preloadEngineScript();
         _hlsBroken.clear();  // the other engine can play a channel that this
                              // one could not
+        tsForgetFailures();
         if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
             settings.liveBuffer > 0)
+          reloadStream(false, 'Settings');
+      }
+    },
+    {
+      id: 'xtreamStream',
+      type: 'choice',
+      label: 'Xtream live channels',
+      sub:
+          'Continuous changes channels faster. A channel that does not play this way plays in segments. Only with Shaka Player and the rewind buffer',
+      options: XTREAM_STREAM_OPTIONS,
+      get: () => settings.xtreamStream,
+      set: v => {
+        settings.xtreamStream = v;
+        saveSettings();
+        tsForgetFailures();
+        if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
+            liveEngine.shaka && !catchup)
           reloadStream(false, 'Settings');
       }
     },
@@ -629,7 +647,11 @@ const SETTINGS_TABS = [
       'subBg', 'subEdge', 'capCase'
     ]
   },
-  {id: 'advanced', label: 'Advanced', rows: ['liveEngine', 'avSync', 'diag']},
+  {
+    id: 'advanced',
+    label: 'Advanced',
+    rows: ['liveEngine', 'xtreamStream', 'avSync', 'diag']
+  },
 ];
 /** The tab that shows. The overlay opens on the last tab of this session. */
 let settingsTab = 'general';
@@ -875,7 +897,7 @@ function settingsMoveFocus(dir) {
   settingsShowFocus(list, foc[settingsFocusIdx]);
 }
 const SETTINGS_NO_REPEAT =
-    new Set(['liveBuffer', 'liveEngine', 'avSync', 'xtXmltv']);
+    new Set(['liveBuffer', 'liveEngine', 'xtreamStream', 'avSync', 'xtXmltv']);
 function settingsChange(r, dir) {
   if (r.type === 'choice') {
     const i = r.options.findIndex(x => x.v === r.get());
@@ -1009,6 +1031,7 @@ function diagLines() {
       settings.liveEngine}`);
   const stats = shakaStatsLine();
   if (stats) L.push(stats);
+  if (_tsStream) L.push(_tsStream.statsLine());
   if (catchup) L.push(`Catch-up: ${catchup.prog && catchup.prog.title}`);
   const ago = t => {
     const s = Math.max(0, Math.round((Date.now() - t) / 1000));

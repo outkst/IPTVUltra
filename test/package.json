@@ -2,7 +2,9 @@
   "name": "iptvultra-e2e",
   "private": true,
   "scripts": {
-    "test": "node e2e.js"
+    "test": "node e2e.js",
+    "test:unit": "node unit/run.js",
+    "test:load-order": "node load_order.js"
   },
   "devDependencies": {
     "acorn": "^8.12.1",

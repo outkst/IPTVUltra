@@ -3,14 +3,27 @@
 Serves the app from ../IPTVUltra at / and a fake
 player_api.php at /player_api.php on the same origin (no CORS issues).
 Counts get_short_epg requests so lazy loading can be verified at /__stats.
+Sends some live channels as 1 continuous MPEG-TS stream (see TS_CHANNELS).
 """
-import http.server, json, time, urllib.parse, os, sys, threading
+import http.server, json, time, urllib.parse, os, re, select, socket, sys
+import threading
 
 APP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
                        'IPTVUltra')
 N_CHANNELS = int(sys.argv[1]) if len(sys.argv) > 1 else 3000
 PORT = 8765
-stats = {'epg_requests': 0, 'epg_stream_ids': [], 'live_streams': 0}
+stats = {
+    'epg_requests': 0,
+    'epg_stream_ids': [],
+    'live_streams': 0,
+    # The continuous streams: the open connections of each stream ID, the
+    # maximum of open connections at the same time (all IDs), and the requests
+    # of each ID for the .ts URL and for the playlist
+    'ts_open': {},
+    'ts_max': 0,
+    'ts_total': {},
+    'ts_playlists': {}
+}
 lock = threading.Lock()
 
 CATS = [{
@@ -250,6 +263,214 @@ def series_info(sid):
     }
 
 
+# ---- Continuous MPEG-TS live channels ----
+# /live/<user>/<pass>/<id>.ts is 1 endless stream, as from an Xtream provider.
+# /live/<user>/<pass>/<id>.m3u8 is the same channel as an HLS live playlist.
+# All channels have the same timeline, which continues after a reconnect.
+#   9001  a fast burst of the last 6 to 8 s, then real time
+#   9002  the .ts URL answers HTTP 403
+#   9003  the .ts URL answers HTTP 200 with a playlist text
+#   9004  the connection ends after 4 s of media. The next connection continues
+#         at the next frame.
+#   9005  no burst: real time from the start
+# The other IDs have no stream: HTTP 404.
+TS_CHANNELS = ('9001', '9002', '9003', '9004', '9005')
+TS_URL = re.compile(r'/live/[^/]+/[^/]+/(\d+)\.(ts|m3u8)$')
+TS_EPOCH = time.time() - 600  # the time of frame 0 of the timeline
+TS_BURST_S = 6
+TS_CUT_S = 4
+TS_SEG_S = 2  # a key frame each 2 s, as in the fixture
+FPS = 50
+AUDIO_PER_PES = 8
+
+
+class TsLoop:
+    """The hls50 segments as an endless stream with a continuous timeline.
+
+    A loop of the segments is not continuous: the audio of the 3 segments is
+    3360 ticks (1.75 frames) longer than the video. Thus, this class puts the
+    frames into new packets and does not copy the packets. Each video frame is
+    1800 ticks and each audio frame is 1920 ticks after the frame before it.
+    4 loops of the video have the length of 1125 audio frames, thus the audio
+    does not move away from the video.
+    """
+    VIDEO, AUDIO = 0x100, 0x101
+    V_TICKS, A_TICKS = 1800, 1920
+
+    def __init__(self):
+        data = b''
+        for i in range(3):
+            path = os.path.join(os.path.dirname(CLIP), 'hls50', f'seg{i}.ts')
+            with open(path, 'rb') as f:
+                data += f.read()
+        pes = {self.VIDEO: [], self.AUDIO: []}
+        self.tables = {}  # PID -> the PAT or the PMT packet
+        for o in range(0, len(data), 188):
+            p = data[o:o + 188]
+            pid = (p[1] & 0x1f) << 8 | p[2]
+            if pid not in pes:
+                if p[1] & 0x40 and pid in (0, 0x1000):
+                    self.tables.setdefault(pid, p)
+                continue
+            payload = p[5 + p[4]:] if p[3] & 0x20 else p[4:]
+            if p[1] & 0x40:
+                pes[pid].append(bytearray())
+            pes[pid][-1] += payload
+        self.v0 = self.pts(pes[self.VIDEO][0])
+        self.a0 = self.pts(pes[self.AUDIO][0])
+        self.video = [bytes(u[9 + u[8]:]) for u in pes[self.VIDEO]]
+        adts = b''.join(bytes(u[9 + u[8]:]) for u in pes[self.AUDIO])
+        self.audio = []
+        while adts:
+            n = (adts[3] & 3) << 11 | adts[4] << 3 | adts[5] >> 5
+            self.audio.append(adts[:n])
+            adts = adts[n:]
+
+    @staticmethod
+    def pts(u):
+        return ((u[9] >> 1 & 7) << 30 | u[10] << 22 | u[11] >> 1 << 15 |
+                u[12] << 7 | u[13] >> 1)
+
+    @staticmethod
+    def packets(pid, pes, cc, pcr=None, key=False):
+        """The TS packets of 1 PES unit. cc keeps the counter of each PID."""
+        out = []
+        pos = 0
+        while pos < len(pes):
+            body = b''  # the adaptation field without its length
+            if pos == 0 and pcr is not None:
+                body = bytes([0x50 if key else 0x10]) + (
+                    (pcr % 2**33) << 15 | 0x3f << 9).to_bytes(6, 'big')
+            room = 184 - (len(body) + 1 if body else 0)
+            pad = room - (len(pes) - pos)
+            if pad > 1 and not body:
+                body = b'\0' + b'\xff' * (pad - 2)
+            elif pad > 0 and body:
+                body += b'\xff' * pad
+            # A field with the length 0 fills 1 byte
+            af = bytes([len(body)]) + body if body or pad == 1 else b''
+            n = 184 - len(af)
+            cc[pid] = (cc.get(pid, -1) + 1) & 15
+            out.append(
+                bytes([
+                    0x47, (0x40 if pos == 0 else 0) | pid >> 8, pid & 0xff,
+                    (0x30 if af else 0x10) | cc[pid]
+                ]) + af + pes[pos:pos + n])
+            pos += n
+        return b''.join(out)
+
+    @staticmethod
+    def pes(stream_id, pts, data):
+        """A PES unit with a PTS. The video has the length 0, as in the file."""
+        pts %= 2**33
+        size = 0 if stream_id == 0xe0 else len(data) + 8
+        return bytes([
+            0, 0, 1, stream_id, size >> 8, size & 0xff, 0x80, 0x80, 5,
+            0x21 | pts >> 30 << 1, pts >> 22 & 0xff, pts >> 14 & 0xfe | 1,
+            pts >> 7 & 0xff, pts << 1 & 0xfe | 1
+        ]) + data
+
+    def table(self, pid, cc):
+        cc[pid] = (cc.get(pid, -1) + 1) & 15
+        p = self.tables[pid]
+        return p[:3] + bytes([p[3] & 0xf0 | cc[pid]]) + p[4:]
+
+    def frames(self, first, last, cc):
+        """The stream from video frame `first` to `last - 1` of the timeline.
+
+        Args:
+          first, last: the numbers of video frames since TS_EPOCH.
+          cc: a dict with the continuity counters. The caller keeps it for the
+            next part of the stream.
+        """
+        out = []
+        for f in range(first, last):
+            dts = self.v0 + f * self.V_TICKS
+            key = f % (FPS * TS_SEG_S) == 0
+            if key or f % 25 == 0:
+                out += [self.table(0, cc), self.table(0x1000, cc)]
+            out.append(
+                self.packets(self.VIDEO,
+                             self.pes(0xe0, dts,
+                                      self.video[f % len(self.video)]), cc,
+                             dts - 63000, key))
+            # The audio PES units that start before the next video frame
+            a = -((self.a0 - dts) // self.A_TICKS)
+            while self.a0 + a * self.A_TICKS < dts + self.V_TICKS:
+                if a % AUDIO_PER_PES == 0:
+                    data = b''.join(
+                        self.audio_frame(a + i) for i in range(AUDIO_PER_PES))
+                    out.append(
+                        self.packets(
+                            self.AUDIO,
+                            self.pes(0xc0, self.a0 + a * self.A_TICKS, data),
+                            cc))
+                a += 1
+        return b''.join(out)
+
+    def audio_frame(self, a):
+        """Audio frame `a` of the timeline: the sound of its video loop."""
+        loop_ticks = len(self.video) * self.V_TICKS
+        loop = a * self.A_TICKS // loop_ticks
+        start = -(-loop * loop_ticks // self.A_TICKS)
+        return self.audio[a - start]
+
+
+_ts_loop = None
+_ts_conns = {}  # the socket of each open stream -> its stream ID
+_ts_9004 = {'at': 0}  # where 9004 continues: {frame, cc, at}
+
+
+def ts_loop():
+    global _ts_loop
+    with lock:
+        if _ts_loop is None:
+            _ts_loop = TsLoop()
+        return _ts_loop
+
+
+def ts_live_frame():
+    """The video frame that is live at this time."""
+    return int((time.time() - TS_EPOCH) * FPS)
+
+
+def ts_close(conn):
+    """Removes a stream from the count. The caller holds the lock."""
+    sid = _ts_conns.pop(conn, None)
+    if sid is not None:
+        stats['ts_open'][sid] -= 1
+
+
+def ts_open(conn, sid):
+    """Counts a new stream.
+
+    The server sees a closed connection only at its next write. Thus, this
+    function first removes the streams whose client closed the connection. An
+    app that stops 1 stream and then starts the next one has a maximum of 1.
+    """
+    with lock:
+        for c in list(_ts_conns):
+            try:
+                if (select.select([c], [], [], 0)[0] and
+                        not c.recv(1, socket.MSG_PEEK)):
+                    ts_close(c)
+            except (OSError, ValueError):
+                ts_close(c)
+        _ts_conns[conn] = sid
+        stats['ts_open'][sid] = stats['ts_open'].get(sid, 0) + 1
+        stats['ts_max'] = max(stats['ts_max'], len(_ts_conns))
+
+
+def ts_playlist():
+    """The HLS live playlist: the last 5 segments of the timeline."""
+    n = ts_live_frame() // (FPS * TS_SEG_S)
+    return ('#EXTM3U\n#EXT-X-VERSION:3\n'
+            f'#EXT-X-TARGETDURATION:{TS_SEG_S}\n'
+            f'#EXT-X-MEDIA-SEQUENCE:{n - 5}\n' +
+            ''.join(f'#EXTINF:{TS_SEG_S}.000000,\n/hlslive/{i}.ts\n'
+                    for i in range(n - 5, n))).encode()
+
+
 class H(http.server.SimpleHTTPRequestHandler):
 
     def __init__(self, *a, **kw):
@@ -287,9 +508,75 @@ class H(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data[start:end + 1])
 
+    def send_body(self, body, ctype):
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_ts(self, sid):
+        """Sends the endless stream of a channel until the client stops."""
+        loop = ts_loop()
+        ts_open(self.connection, sid)
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'video/mp2t')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            live = ts_live_frame()
+            burst = 0 if sid == '9005' else TS_BURST_S * FPS
+            # Start at a key frame
+            f = (live - burst) // (FPS * TS_SEG_S) * FPS * TS_SEG_S
+            # The stream is never more than `ahead` frames after the clock. For
+            # 9005, the first frame goes now and not with the burst.
+            ahead = live - f if sid == '9005' else 0
+            end = None
+            cc = {}
+            if sid == '9004':
+                # After 30 s with no connection, the channel starts again
+                if time.time() - _ts_9004['at'] < 30:
+                    f, cc = _ts_9004['frame'], _ts_9004['cc']
+                end = f + TS_CUT_S * FPS
+            while end is None or f < end:
+                to = ts_live_frame() - ahead + 1
+                if end is not None:
+                    to = min(to, end)
+                # Parts of 0.5 s or less: the client can stop the burst
+                to = min(to, f + FPS // 2)
+                if to > f:
+                    self.wfile.write(loop.frames(f, to, cc))
+                    f = to
+                    if sid == '9004':
+                        _ts_9004.update(frame=f, cc=cc, at=time.time())
+                if f > ts_live_frame() - ahead:
+                    time.sleep(0.04)
+        except OSError:
+            pass  # the client closed the connection
+        finally:
+            with lock:
+                ts_close(self.connection)
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        m = TS_URL.match(u.path)
+        if m and m[1] in TS_CHANNELS:
+            sid, ext = m.groups()
+            key = 'ts_total' if ext == 'ts' else 'ts_playlists'
+            with lock:
+                stats[key][sid] = stats[key].get(sid, 0) + 1
+            if ext == 'm3u8' or sid == '9003':
+                return self.send_body(ts_playlist(),
+                                      'application/vnd.apple.mpegurl')
+            if sid == '9002':
+                return self.send_error(403)
+            return self.send_ts(sid)
+        m = re.match(r'/hlslive/(\d+)\.ts$', u.path)
+        if m:
+            f = int(m[1]) * FPS * TS_SEG_S
+            return self.send_body(ts_loop().frames(f, f + FPS * TS_SEG_S, {}),
+                                  'video/mp2t')
         if u.path.startswith('/timeshift/'):
             with lock:
                 stats['timeshift_requests'] = stats.get('timeshift_requests',
@@ -508,6 +795,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                 stats['media_requests'] = 0
                 stats['timeshift_requests'] = 0
                 stats['full_epg_requests'] = 0
+                stats['ts_max'] = len(_ts_conns)
+                stats['ts_total'] = {}
+                stats['ts_playlists'] = {}
             return self.send_json({'ok': True})
         if u.path == '/player_api.php':
             if q.get('username', [''])[0] != 'user' or q.get('password',
@@ -621,7 +911,14 @@ class H(http.server.SimpleHTTPRequestHandler):
         return super().do_GET()
 
 
+class Server(http.server.ThreadingHTTPServer):
+    # Linux drops a new connection when the queue is full, and the client then
+    # waits 1 s or more. The default of 5 is less than the 6 connections of
+    # Chrome.
+    request_queue_size = 64
+
+
 if __name__ == '__main__':
     print(f'mock xtream on http://localhost:{PORT} with {N_CHANNELS} channels',
           flush=True)
-    http.server.ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
+    Server(('127.0.0.1', PORT), H).serve_forever()
