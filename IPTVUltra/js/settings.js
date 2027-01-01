@@ -363,7 +363,7 @@ function settingsRows() {
       type: 'choice',
       label: 'Xtream live channels',
       sub:
-          'Continuous changes channels faster. A channel that does not play this way plays in segments. Only with Shaka Player and the rewind buffer',
+          'Continuous changes channels faster, and plays .ts channels and .ts catch-up with rewind. A channel that does not play this way plays in segments. Only with Shaka Player and the rewind buffer',
       options: XTREAM_STREAM_OPTIONS,
       get: () => settings.xtreamStream,
       set: v => {
@@ -371,7 +371,9 @@ function settingsRows() {
         saveSettings();
         tsForgetFailures();
         if (vodMode === 'live' && !vodPlay.active && currentChannelIndex >= 0 &&
-            liveEngine.shaka && !catchup)
+            (liveEngine.shaka ||
+             isRawTsUrl(channels[currentChannelIndex].url)) &&
+            !catchup)
           reloadStream(false, 'Settings');
       }
     },
@@ -1055,9 +1057,8 @@ function diagLines() {
                 ci.max === 1 ? '' : 's'} in use · status ${ci.status || '?'}${
                 ci.exp ? ` · expires ${new Date(ci.exp).toLocaleDateString()}` :
                          ''} · checked ${ago(ci.at)}${
-                accountProblemText(ci) ?
-                    ' · ⚠️ ' + accountProblemText(ci) :
-                    ''}` :
+                accountProblemText(ci) ? ' · ⚠️ ' + accountProblemText(ci) :
+                                         ''}` :
             'Account check: not run yet (runs on the first failure of a stream)');
   }
   L.push('');

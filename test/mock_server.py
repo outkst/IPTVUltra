@@ -3,10 +3,11 @@
 Serves the app from ../IPTVUltra at / and a fake
 player_api.php at /player_api.php on the same origin (no CORS issues).
 Counts get_short_epg requests so lazy loading can be verified at /__stats.
-Sends some live channels as 1 continuous MPEG-TS stream (see TS_CHANNELS).
+Sends some live channels as 1 continuous MPEG-TS stream (see TS_CHANNELS), and
+the archive of one channel as MPEG-TS only (see TS_ARCHIVE).
 """
 import http.server, json, time, urllib.parse, os, re, select, socket, sys
-import threading
+import calendar, threading
 
 APP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
                        'IPTVUltra')
@@ -22,7 +23,9 @@ stats = {
     'ts_open': {},
     'ts_max': 0,
     'ts_total': {},
-    'ts_playlists': {}
+    'ts_playlists': {},
+    # The path of each catch-up request, in the sequence of the requests
+    'timeshift_urls': []
 }
 lock = threading.Lock()
 
@@ -283,6 +286,29 @@ TS_SEG_S = 2  # a key frame each 2 s, as in the fixture
 FPS = 50
 AUDIO_PER_PES = 8
 
+# ---- .ts channels of an M3U playlist ----
+# /raw/9001.ts  the same endless stream as the live channel 9001. Its ID in
+#               the stats is raw9001.
+# /raw/file.ts  a file of 6 s with a Content-Length
+RAW_URL = re.compile(r'/raw/(9001|file)\.ts$')
+
+# ---- A catch-up archive that is only MPEG-TS ----
+# /timeshift/<user>/<pass>/<minutes>/<YYYY-MM-DD:HH-MM>/9050.ts is the media
+# from that minute (UTC). The .m3u8 URL of this stream ID answers HTTP 404.
+# The frame number comes from the time of day, thus 2 requests have the same
+# time stamps for the same time. The first 60 s come immediately, and then the
+# media comes at 10 times real time. Thus, a position far ahead is not in the
+# data that the app has.
+TS_ARCHIVE = '9050'
+TS_ARCHIVE_URL = re.compile(
+    r'/timeshift/[^/]+/[^/]+/(\d+)/(\d{4}-\d\d-\d\d:\d\d-\d\d)/' + TS_ARCHIVE +
+    r'\.(ts|m3u8)$')
+# The time of frame 0: a full minute, 6 h before the start of the server. Then
+# the 33-bit time stamps do not start again at 0 during the tests.
+TS_ARCHIVE_EPOCH = int(TS_EPOCH) // 60 * 60 - 6 * 3600
+TS_ARCHIVE_BURST_S = 60
+TS_ARCHIVE_SPEED = 10
+
 
 class TsLoop:
     """The hls50 segments as an endless stream with a continuous timeline.
@@ -379,7 +405,7 @@ class TsLoop:
         """The stream from video frame `first` to `last - 1` of the timeline.
 
         Args:
-          first, last: the numbers of video frames since TS_EPOCH.
+          first, last: the numbers of video frames since frame 0.
           cc: a dict with the continuity counters. The caller keeps it for the
             next part of the stream.
         """
@@ -554,6 +580,43 @@ class H(http.server.SimpleHTTPRequestHandler):
             with lock:
                 ts_close(self.connection)
 
+    def send_ts_archive(self, mins, start):
+        """Sends the media of `mins` minutes of the .ts archive.
+
+        Args:
+          mins: the length in minutes.
+          start: the start minute (UTC), as in the URL.
+        """
+        t = calendar.timegm(time.strptime(start, '%Y-%m-%d:%H-%M'))
+        # The archive has no media of the future
+        stop = min(t + mins * 60, int(time.time()))
+        first = f = (t - TS_ARCHIVE_EPOCH) * FPS
+        last = (stop - TS_ARCHIVE_EPOCH) * FPS
+        loop = ts_loop()
+        ts_open(self.connection, TS_ARCHIVE)
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'video/mp2t')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            begin = time.time()
+            cc = {}
+            while f < last:
+                secs = TS_ARCHIVE_BURST_S + (time.time() -
+                                             begin) * TS_ARCHIVE_SPEED
+                # Parts of 1 s or less: the client can stop the download
+                to = min(last, first + int(secs * FPS), f + FPS)
+                if to > f:
+                    self.wfile.write(loop.frames(f, to, cc))
+                    f = to
+                else:
+                    time.sleep(0.04)
+        except OSError:
+            pass  # the client closed the connection
+        finally:
+            with lock:
+                ts_close(self.connection)
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
@@ -569,6 +632,20 @@ class H(http.server.SimpleHTTPRequestHandler):
             if sid == '9002':
                 return self.send_error(403)
             return self.send_ts(sid)
+        m = RAW_URL.match(u.path)
+        if m:
+            sid = 'raw' + m[1]
+            with lock:
+                stats['ts_total'][sid] = stats['ts_total'].get(sid, 0) + 1
+            if m[1] == 'file':
+                data = b''
+                for i in range(3):
+                    path = os.path.join(os.path.dirname(CLIP), 'hls50',
+                                        f'seg{i}.ts')
+                    with open(path, 'rb') as f:
+                        data += f.read()
+                return self.send_body(data, 'video/mp2t')
+            return self.send_ts(sid)
         m = re.match(r'/hlslive/(\d+)\.ts$', u.path)
         if m:
             f = int(m[1]) * FPS * TS_SEG_S
@@ -579,6 +656,15 @@ class H(http.server.SimpleHTTPRequestHandler):
                 stats['timeshift_requests'] = stats.get('timeshift_requests',
                                                         0) + 1
                 stats['last_timeshift'] = u.path
+                stats['timeshift_urls'].append(u.path)
+            m = TS_ARCHIVE_URL.match(u.path)
+            if m:
+                if m[3] == 'm3u8':
+                    return self.send_error(404)
+                with lock:
+                    stats['ts_total'][TS_ARCHIVE] = stats['ts_total'].get(
+                        TS_ARCHIVE, 0) + 1
+                return self.send_ts_archive(int(m[1]), m[2])
             if u.path.endswith('.m3u8'):
                 # The archive as HLS: a VOD playlist of the hls50 segments.
                 # The stream ID 404 has no HLS archive.
@@ -791,6 +877,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 stats['vod_actions'] = []
                 stats['media_requests'] = 0
                 stats['timeshift_requests'] = 0
+                stats['timeshift_urls'] = []
                 stats['full_epg_requests'] = 0
                 stats['ts_max'] = len(_ts_conns)
                 stats['ts_total'] = {}

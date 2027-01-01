@@ -284,12 +284,14 @@ function updateLiveOsd() {
         `${chDisplayNum(ch, currentChannelIndex)}  ${ch.name} · ⏪ Catch-up`;
     document.getElementById('vodOsdSub').textContent =
         `${p.title} · ${formatClock(p.start)} – ${formatClock(p.stop)}`;
-    const dur = (isFinite(videoPlayer.duration) && videoPlayer.duration) ||
+    // The media of a .ts archive has only a part of the program
+    const dur = (!catchupStream() && isFinite(videoPlayer.duration) &&
+                 videoPlayer.duration) ||
         catchup.dur || 0;
     // A scrub or a step that waits shows its virtual position
     const pos = _scrubPos !== null ? _scrubPos :
         _stepPos !== null          ? _stepPos :
-                                     (videoPlayer.currentTime || 0);
+                                     catchupPos();
     const pct = dur ? Math.min(100, pos / dur * 100) : 0;
     document.getElementById('vodBarFill').style.width = pct + '%';
     document.getElementById('vodBarKnob').style.left = pct + '%';

@@ -29,7 +29,7 @@ function startStallWatchdog() {
         !vodPlay.active &&
         (_RE_LIVE_TS.test(videoPlayer.currentSrc || '') || _srcNoEnd);
     if ((videoPlayer.paused && !liveEnded) || currentChannelIndex < 0 ||
-        liveEngine.engineWait ||
+        liveEngine.engineWait || (document.hidden && catchupStream()) ||
         (liveEngineActive() &&
          (videoPlayer.readyState === 0 || liveEngine.placeholder))) {
       stallCount = 0;
@@ -75,8 +75,9 @@ function startStallWatchdog() {
           return;
         }
         _reloadAttempts++;
-        // A continuous stream that gives data but no picture can play as HLS
-        if (_tsStream)
+        // A continuous stream that gives data but no picture can play as HLS.
+        // A catch-up opens its archive again at the same position.
+        if (_tsStream && !_tsStream.archive)
           tsStreamFailed(liveEngine.url, 'no progress', false);
         else
           reloadStream(true, 'watchdog');

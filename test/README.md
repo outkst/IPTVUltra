@@ -117,11 +117,24 @@ live playlist is `/live/user/pass/<ID>.m3u8`.
 All other IDs answer HTTP 404. These channels are not in the channel list of
 the mock provider.
 
+Two URLs are for the `.ts` channels of an M3U playlist:
+
+- `/raw/9001.ts`: the same endless stream as the channel 9001. Its ID in
+  `/__stats` is `raw9001`.
+- `/raw/file.ts`: a file of 6 s with a `Content-Length`.
+
+The stream ID 9050 has a catch-up archive that is only MPEG-TS:
+`/timeshift/user/pass/<minutes>/<YYYY-MM-DD:HH-MM>/9050.ts`. The `.m3u8` URL
+answers HTTP 404. The first 60 s come immediately, then the media comes at 10
+times real time. Two requests have the same time stamps for the same time of
+day. For all other IDs, the `.ts` archive is the file `clip.mp4`.
+
 `/__stats` shows these values:
 
 - `ts_open`: the number of open `.ts` connections for each ID.
 - `ts_max`: the maximum number of open `.ts` connections at the same time, for
   all IDs together. `/__reset` sets it to the number of connections that are
   open.
+- `timeshift_urls`: the path of each catch-up request, in sequence.
 - `ts_total`: the number of `.ts` requests for each ID.
 - `ts_playlists`: the number of `.m3u8` requests for each ID.

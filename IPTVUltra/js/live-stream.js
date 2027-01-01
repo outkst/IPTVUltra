@@ -1,6 +1,7 @@
 /**
- * @fileoverview The continuous stream of an Xtream live channel: 1 HTTP
- * download, cut into segments in memory, as a live playlist for Shaka Player.
+ * @fileoverview The continuous MPEG-TS streams: 1 HTTP download, cut into
+ * segments in memory, as a live playlist for Shaka Player. An Xtream live
+ * channel, a .ts channel of an M3U playlist, and a .ts catch-up play this way.
  */
 
 // ----- Continuous stream (Xtream live channels) -----
@@ -15,12 +16,25 @@
 //
 // When the .ts stream is not usable, tsStreamFailed() in live-engine.js plays
 // the channel as HLS.
+//
+// Two other sources have only a .ts stream:
+// - A .ts channel of an M3U playlist (`raw`).
+// - The archive of a provider that does not send it as HLS (TsArchiveStream).
+// When their stream is not usable, the native pipeline plays them. The native
+// pipeline gives no rewind and no captions, and it can open more than 1
+// connection to the same URL.
 const TS_SCHEME = 'iptvts';
 const TS_START_MS = 15 * 1000;  // no segment after this time: play as HLS
 // After this time, the channel plays as HLS when the stream sent no data, or
 // when its key frames are far apart: it does not get better.
 const TS_NO_DATA_MS = 5 * 1000;
 const TS_LONG_GOP_SECS = 4;
+// A .ts channel of an M3U playlist can come from a tuner that starts slowly,
+// and HLS is not available for it
+const TS_RAW_NO_DATA_MS = 10 * 1000;
+// A shorter answer with a length is a file, not a live stream. Some servers
+// give a very large length for a live stream.
+const TS_FILE_BYTES = 20 * 1000 * 1000 * 1000;
 const TS_STALL_TICKS = 8;  // seconds without data, then a new connection
 // The same, when the picture stops soon. A provider that sends the media in
 // large parts gets more time.
@@ -139,23 +153,47 @@ function tsProviderHls(url) {
   return false;
 }
 /**
+ * Tells if the settings and the browser permit continuous streams.
+ * @return {boolean}
+ */
+function tsStreamsOn() {
+  return settings.xtreamStream === 'ts' &&
+      typeof ReadableStream !== 'undefined' &&
+      typeof AbortController !== 'undefined';
+}
+// The .ts channels of M3U playlists. An Xtream provider also gives an M3U
+// playlist with URLs that have no extension: /user/pass/1234.
+const TS_RAW_PATH = /^https?:\/\/[^?#]+\.ts(\?|#|$)/i;
+const TS_RAW_QUERY = /^https?:\/\/[^#]*[?&](type|output)=(ts|mpegts)(&|#|$)/i;
+const TS_RAW_XTREAM = /^https?:\/\/[^/?#]+\/(live\/)?[^/?#]+\/[^/?#]+\/\d+$/i;
+/**
+ * Tells if a URL of a live channel is an MPEG-TS stream, not HLS.
+ * @param {string} url
+ * @return {boolean}
+ */
+function isRawTsUrl(url) {
+  return !isHlsUrl(url) &&
+      (TS_RAW_PATH.test(url) || TS_RAW_QUERY.test(url) ||
+       TS_RAW_XTREAM.test(url));
+}
+/**
  * Gives the URL of the continuous stream of a live channel.
  * @param {string} url The URL of the channel.
- * @return {string} The .ts URL, or '' when the channel plays as HLS.
+ * @return {string} The .ts URL, or '' when the channel plays as HLS, or on the
+ *     native pipeline.
  */
 function tsLiveUrl(url) {
-  if (settings.xtreamStream !== 'ts' || !XTREAM_LIVE_HLS.test(url)) return '';
-  if (typeof ReadableStream === 'undefined' ||
-      typeof AbortController === 'undefined')
-    return '';
+  const raw = isRawTsUrl(url);
+  if (!tsStreamsOn() || !(raw || XTREAM_LIVE_HLS.test(url))) return '';
   if ((_tsRefused.get(url) || 0) > Date.now()) return '';
   if (tsProviderHls(url)) return '';
-  return url.replace(XTREAM_LIVE_HLS, '$1.ts');
+  return raw ? url : url.replace(XTREAM_LIVE_HLS, '$1.ts');
 }
 /** Lets each channel try its continuous stream again. */
 function tsForgetFailures() {
   _tsRefused.clear();
   _tsProviders.clear();
+  _catchupTsBad.clear();
 }
 
 let _tsStreams = 0;    // the number of the last stream
@@ -176,6 +214,12 @@ class TsLiveStream {
     this.playlistUrl = `${TS_SCHEME}://live/${this.id}/index.m3u8`;
     this.bytes = 0;
     this.connections = 0;
+    /** True for a .ts channel that has no HLS. */
+    this.raw = false;
+    /** True for a catch-up. */
+    this.archive = false;
+    /** True when all the media came: only for a catch-up. */
+    this.finished = false;
     this._onFail = onFail;
     this._canWait = canWait;
     this._stopped = false;
@@ -206,6 +250,7 @@ class TsLiveStream {
     this._goodFrom = 0;
     this._startTimer = 0;
     this._tick = 0;
+    this._held = null;  // {promise, release} while the download waits
   }
 
   /** @return {boolean} True after the first segment. */
@@ -218,7 +263,7 @@ class TsLiveStream {
     if (this._stopped || this.connections) return;
     this._limitStart();
     this._tick = setInterval(() => {
-      if (!this._abort) return;
+      if (!this._abort || this._held) return;
       if (this._firstByteAt &&
           performance.now() - this._firstByteAt > TS_BAD_RESET_MS) {
         const p = tsProvider(this.url);
@@ -241,12 +286,28 @@ class TsLiveStream {
       const secs = !this._seq && this._firstByteAt && this._cutter ?
           this._cutter.mediaSecs :
           0;
-      if (secs > TS_LONG_GOP_SECS) tsProviderCount(this.url, 'bad');
+      if (secs > TS_LONG_GOP_SECS) this._count('bad');
       if (!this._firstByteAt || secs > TS_LONG_GOP_SECS)
         fail();
       else
         this._startTimer = setTimeout(fail, TS_START_MS - TS_NO_DATA_MS);
-    }, TS_NO_DATA_MS);
+    }, this.raw ? TS_RAW_NO_DATA_MS : TS_NO_DATA_MS);
+  }
+
+  /**
+   * Counts a bad result of the provider.
+   * @param {string} what See tsProviderCount.
+   */
+  _count(what) {
+    // A server in the home network sends in real time. HLS is not available,
+    // and the native pipeline is not faster.
+    if (this.raw && what === 'slow') return;
+    tsProviderCount(this.url, what);
+  }
+
+  /** @return {string} The URL of the next connection. */
+  _address() {
+    return this.url;
   }
 
   /** Stops the download and removes the segments. */
@@ -314,8 +375,8 @@ class TsLiveStream {
     });
     this._cutter = cutter;
     try {
-      const r =
-          await fetch(this.url, {signal: abort.signal, cache: 'no-store'});
+      const r = await fetch(
+          this._address(), {signal: abort.signal, cache: 'no-store'});
       if (this._abort !== abort) return;
       if (!r.ok) {
         // A wrong URL or format does not get better. Other answers can be the
@@ -336,6 +397,11 @@ class TsLiveStream {
         this._fail('the answer is not a stream', true);
         return;
       }
+      const length = +r.headers.get('content-length') || 0;
+      if (this.raw && length > 0 && length < TS_FILE_BYTES) {
+        this._fail('a file, not a live stream', true);
+        return;
+      }
       const reader = r.body.getReader();
       for (;;) {
         const {done, value} = await reader.read();
@@ -353,7 +419,14 @@ class TsLiveStream {
         if (this._tries && performance.now() - this._goodFrom > TS_GOOD_MS)
           this._tries = 0;
         this._answer();
+        if (this._held) {
+          // The provider waits too, because the app does not read
+          await this._held.promise;
+          if (this._abort !== abort) return;
+          this._idle = 0;
+        }
       }
+      if (this._closed(cutter, firstSeq)) return;
       // An error page that is not MPEG-TS gives an error. After the start, the
       // new connection sends the last segment again, and complete.
       if (!this._seq) cutter.flush();
@@ -369,6 +442,16 @@ class TsLiveStream {
       if (this._abort === abort)
         this._lost(`network error (${e && e.message || e})`);
     }
+  }
+
+  /**
+   * Does the work for a connection that the provider closed without an error.
+   * @param {!TsCutter} cutter The cutter of the connection.
+   * @param {number} firstSeq The number of the next segment at its start.
+   * @return {boolean} True when no more work is necessary.
+   */
+  _closed(cutter, firstSeq) {
+    return false;
   }
 
   /**
@@ -388,7 +471,7 @@ class TsLiveStream {
       // The provider counts the connection of the previous channel longer than
       // the app can wait
       if (!this._seq && refused && tsProvider(this.url).played)
-        tsProviderCount(this.url, 'bad');
+        this._count('bad');
       this._fail(reason, false);
       return;
     }
@@ -405,7 +488,7 @@ class TsLiveStream {
 
   /** @param {string} reason The reason of the last loss. */
   _failAgain(reason) {
-    tsProviderCount(this.url, 'bad');
+    this._count('bad');
     this._fail(`${reason}, again and again`, false);
   }
 
@@ -452,11 +535,26 @@ class TsLiveStream {
   }
 
   /**
+   * Tells if the previous connection sent this segment too.
+   * @param {!Object} s The segment.
+   * @param {number} gap The seconds between the last segment and this one, or
+   *     NaN for the first segment.
+   * @param {number} age The time after the first byte of the connection (ms).
+   * @param {boolean} fast True when it came faster than real time.
+   * @return {boolean}
+   */
+  _isOld(s, gap, age, fast) {
+    return !s.discontinuity && gap > -TS_OVERLAP_SECS &&
+        gap + s.duration <= 0.05 &&
+        (age < TS_OVERLAP_MS || (fast && age < TS_OVERLAP_MAX_MS));
+  }
+
+  /**
    * Adds a segment of the cutter.
    * @param {!Object} s
    */
   _add(s) {
-    let discontinuity = s.discontinuity;
+    let discontinuity = s.discontinuity, gap = NaN;
     const now = performance.now(), age = now - this._firstByteAt;
     const fast = s.duration * 1000 >
         TS_REAL_TIME * (now - Math.max(this._addAt, this._firstByteAt));
@@ -464,17 +562,14 @@ class TsLiveStream {
     if (this._end >= 0) {
       // The provider sends the last seconds again after a new connection. The
       // clock has 33 bits.
-      let gap = (s.start - this._end) % TS_WRAP_SECS;
+      gap = (s.start - this._end) % TS_WRAP_SECS;
       if (gap > TS_WRAP_SECS / 2) gap -= TS_WRAP_SECS;
       if (gap < -TS_WRAP_SECS / 2) gap += TS_WRAP_SECS;
-      if (!discontinuity && gap > -TS_OVERLAP_SECS &&
-          gap + s.duration <= 0.05 &&
-          (age < TS_OVERLAP_MS || (fast && age < TS_OVERLAP_MAX_MS)))
-        return;
-      if (Math.abs(gap) > 0.1) discontinuity = true;
     }
+    if (this._isOld(s, gap, age, fast)) return;
+    if (Math.abs(gap) > 0.1) discontinuity = true;
     this._end = (s.start + s.duration) % TS_WRAP_SECS;
-    if (!this._seq) tsProvider(this.url).played = true;
+    if (!this._seq && !this.archive) tsProvider(this.url).played = true;
     // Some providers close each connection after some minutes: new media shows
     // that the stream is good. The next wait is 1 s, not 0.
     this._tries = Math.min(this._tries, 1);
@@ -522,6 +617,14 @@ class TsLiveStream {
       old -= s.data.length;
       if (s.discontinuity) this._removedBreaks++;
     }
+    this._limit(waiting);
+  }
+
+  /**
+   * Stops or continues the download.
+   * @param {number} waiting The bytes that Shaka Player did not get.
+   */
+  _limit(waiting) {
     if (waiting > TS_WAITING_BYTES && !this.full) {
       this.full = true;
       this._disconnect();
@@ -535,9 +638,11 @@ class TsLiveStream {
 
   /** Answers the playlist requests when there is a new segment. */
   _answer() {
-    if (!this._waiting.size || this._seq - 1 <= this._served) return;
+    if (!this._waiting.size || !this._segments.length ||
+        (this._seq - 1 <= this._served && !this.finished))
+      return;
     if (!this._started) {
-      if (!this._ready()) return;
+      if (!this.finished && !this._ready()) return;
       this._started = true;
       clearTimeout(this._startTimer);
     }
@@ -565,7 +670,7 @@ class TsLiveStream {
     else if (this._slowLink())
       diagLog('Continuous stream: the network is not faster than the channel');
     else
-      tsProviderCount(this.url, 'slow');
+      this._count('slow');
     return true;
   }
 
@@ -596,6 +701,7 @@ class TsLiveStream {
           `#EXTINF:${s.duration.toFixed(5)},`,
           `${TS_SCHEME}://live/${this.id}/${s.seq}.ts`);
     }
+    if (this.finished) out.push('#EXT-X-ENDLIST');
     return out.join('\n') + '\n';
   }
 
@@ -680,6 +786,193 @@ class TsLiveStream {
             '' :
             's'} · ${(held / 1e6).toFixed(1)} MB in memory`;
   }
+}
+
+// ----- Catch-up from a .ts archive -----
+// The archive of a provider gives a programme as 1 .ts download. Its URL has a
+// start minute and a length in minutes, and no other position is possible.
+// Thus, a seek out of the buffer opens the archive again at the minute of the
+// target, and the app removes the media before the target.
+//
+// The archive comes faster than real time. When much media waits for Shaka
+// Player, the app does not read the answer, and the provider waits.
+const TS_ARCHIVE_START_MS = 20 * 1000;  // no picture: the native pipeline
+const TS_ARCHIVE_HOLD_BYTES = 24 * 1000 * 1000;
+// A seek removes the media before its target for this time. On a slow link,
+// the picture then starts before the target.
+const TS_ARCHIVE_SKIP_MS = 3000;
+// The last seconds of a programme can be missing in the archive
+const TS_ARCHIVE_END_SECS = 15;
+// The provider counts the previous connection for some seconds
+const TS_ARCHIVE_TRIES = 4;
+// The maximum overlap of 2 connections, with the minutes of the URL
+const TS_ARCHIVE_OVERLAP_SECS = 75;
+
+/** The archive of 1 programme, as a playlist that grows and then ends. */
+class TsArchiveStream extends TsLiveStream {
+  /**
+   * @param {string} url The URL of the full programme.
+   * @param {function(number): {url: string, from: number}} at Gives the
+   *     archive URL for a position in the programme, and the position where
+   *     its media starts (s).
+   * @param {number} dur The length of the programme (s).
+   * @param {number} target The position where the picture starts (s).
+   * @param {function(!TsLiveStream, string, boolean)} onFail
+   * @param {function(number): boolean} canWait
+   */
+  constructor(url, at, dur, target, onFail, canWait) {
+    super(url, onFail, canWait);
+    this.archive = true;
+    this.dur = dur;
+    /** The position in the programme where the media time is 0. */
+    this.base = target;
+    /** The position in the programme after the last segment. */
+    this.end = target;
+    this._at = at;
+    this._target = target;
+    this._from = 0;        // the position at the start of the connection
+    this._next = 0;        // the position of its next segment
+    this._joined = false;  // true after its first new segment
+    this._reopen = false;  // true when a connection closed during a hold
+  }
+
+  /** @return {boolean} True while the download waits. */
+  get held() {
+    return !!this._held;
+  }
+
+  _limitStart() {
+    this._startTimer =
+        setTimeout(() => this._fail('no picture', false), TS_ARCHIVE_START_MS);
+  }
+
+  // The results of an archive tell nothing about the live channels
+  _count(what) {}
+
+  _address() {
+    const a = this._at(this._seq ? this.end : this._target);
+    this._from = this._next = a.from;
+    this._joined = false;
+    return a.url;
+  }
+
+  stop() {
+    super.stop();
+    this._release();
+  }
+
+  show() {
+    if (this.finished) {
+      this._hidden = false;
+      return;
+    }
+    super.show();
+  }
+
+  _isOld(s, gap, age, fast) {
+    const at = this._next;
+    this._next += s.duration;
+    if (!this._seq) {
+      if (at + s.duration <= this._target && age < TS_ARCHIVE_SKIP_MS)
+        return true;
+      this._joined = true;
+      this.base = this.end = at;
+    } else if (!this._joined) {
+      // The clock of the media is exact, but it can change between 2 answers
+      if (Math.abs(gap) < TS_ARCHIVE_OVERLAP_SECS ?
+              gap + s.duration <= 0.05 :
+              at + s.duration <= this.end + 0.05)
+        return true;
+      this._joined = true;
+    }
+    return false;
+  }
+
+  _add(s) {
+    const n = this._seq;
+    super._add(s);
+    if (this._seq > n) this.end += s.duration;
+  }
+
+  /**
+   * The programme ends, or the provider closed the connection before its end.
+   */
+  _closed(cutter, firstSeq) {
+    const near =
+        this._from + cutter.mediaSecs >= this.dur - TS_ARCHIVE_END_SECS;
+    // The archive has no more media: this connection sent only old media
+    const last = firstSeq > 0 && this._seq === firstSeq && cutter.mediaSecs > 0;
+    if (near || last) {
+      const abort = this._abort;
+      cutter.flush();
+      if (this._abort !== abort) return true;
+      if (this._seq) {
+        this._finish();
+        return true;
+      }
+    }
+    if (this._seq === firstSeq) return false;
+    this._disconnect();
+    if (this._held)
+      this._reopen = true;
+    else
+      this._connect();
+    return true;
+  }
+
+  _lost(reason, refused = false) {
+    this._disconnect();
+    const n = this._tries++;
+    // After the last media, a provider answers with an error or with no data
+    const gone = this._seq > 0 && /^HTTP 4(04|10)|closed/.test(reason);
+    if (gone && n >= 1) {
+      this._finish();
+      return;
+    }
+    if (n >= TS_ARCHIVE_TRIES && !(this._seq && this._canWait(TS_WAIT_SECS))) {
+      this._fail(reason, false);
+      return;
+    }
+    diagLog(`Catch-up stream: ${reason}, connects again`);
+    this._retryTimer = setTimeout(
+        () => this._connect(),
+        TS_RETRY_MS[Math.min(n + 1, TS_RETRY_MS.length - 1)]);
+  }
+
+  /** All the media came: the playlist gets its end. */
+  _finish() {
+    this._disconnect();
+    clearTimeout(this._retryTimer);
+    clearTimeout(this._startTimer);
+    clearInterval(this._tick);
+    this.finished = true;
+    this._answer();
+  }
+
+  _limit(waiting) {
+    if (waiting > TS_ARCHIVE_HOLD_BYTES) {
+      if (this._held) return;
+      let release = null;
+      const promise = new Promise(r => release = r);
+      this._held = {promise, release};
+    } else if (this._held && waiting < TS_REFILL_BYTES) {
+      this._release();
+      if (!this._reopen) return;
+      this._reopen = false;
+      this._connect();
+    }
+  }
+
+  _release() {
+    const h = this._held;
+    this._held = null;
+    if (h) h.release();
+  }
+}
+
+/** @return {?TsArchiveStream} The stream of the catch-up that plays. */
+function catchupStream() {
+  return catchup && _tsStream && _tsStream.archive ? _tsStream : null;
 }
 
 /**

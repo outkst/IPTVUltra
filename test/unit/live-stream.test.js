@@ -681,7 +681,7 @@ test('HLS stays for the setting, hls.js, and other URLs', async () => {
   assert.strictEqual(
       app.run(`tsLiveUrl('${HLS(1)}')`), 'http://p/live/u/p/1.ts');
   assert.strictEqual(app.run(`tsLiveUrl('http://x/a.m3u8')`), '');
-  assert.strictEqual(app.run(`tsLiveUrl('http://p/live/u/p/1.ts')`), '');
+  assert.strictEqual(app.run(`tsLiveUrl('http://x/a.mpd')`), '');
   app.run(`settings.xtreamStream = 'hls'`);
   await app.play(0);
   assert.strictEqual(lastLoad(app), HLS(1));

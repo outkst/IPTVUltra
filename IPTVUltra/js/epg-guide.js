@@ -262,39 +262,116 @@ function xtreamNoteEpgOffset(ep) {
       }
     });
 }
-function catchupUrl(ch, prog) {
-  const mins = Math.max(1, Math.ceil((prog.stop - prog.start) / 60000));
+/**
+ * Gives the archive URL of a program.
+ * @param {!Object} ch The channel.
+ * @param {!Object} prog The program.
+ * @param {number=} start The start of the archive (ms), for a part of the
+ *     program.
+ * @param {string=} ext The format: 'm3u8' or 'ts'.
+ * @return {string}
+ */
+function catchupUrl(ch, prog, start = prog.start, ext = catchupExt()) {
+  const mins = Math.max(1, Math.ceil((prog.stop - start) / 60000));
   return `${_xt.base}/timeshift/${encodeURIComponent(_xt.user)}/${
       encodeURIComponent(_xt.pass)}/${mins}/${
       fmtTimeshiftStart(
-          epgUnshiftTime(prog.start), _xt.tz,
+          epgUnshiftTime(start), _xt.tz,
           prog.tsOff)}/${ch.streamId}.${
-      catchupExt()}`;  // archive is indexed by provider time
+      ext}`;  // archive is indexed by provider time
+}
+/**
+ * Gives the .ts archive from the minute of a position in a program.
+ * @param {!Object} ch The channel.
+ * @param {!Object} prog The program.
+ * @param {number} pos The position in the program (s).
+ * @return {{url: string, from: number}} The URL, and the position where its
+ *     media starts. It is less than 0 when the program does not start at a full
+ *     minute.
+ */
+function catchupPart(ch, prog, pos) {
+  const last = Math.max(prog.start, prog.stop - 1000);
+  const ms = Math.min(last, prog.start + Math.max(0, pos) * 1000);
+  const start = Math.floor(ms / 60000) * 60000;
+  return {
+    url: catchupUrl(ch, prog, start, 'ts'),
+    from: (start - prog.start) / 1000
+  };
 }
 // When Shaka Player is the live engine, a catch-up first uses the archive as
 // HLS (.m3u8): Shaka Player then plays E-AC-3 audio and gives the tracks
 // menu. If the provider does not send the archive as HLS, the catch-up
-// continues with the .ts URL on the native pipeline, and the next catch-ups
-// of the session use the .ts URL immediately.
+// continues with the .ts URL, and the next catch-ups of the session use the
+// .ts URL immediately. The .ts archive also plays in Shaka Player, through
+// TsArchiveStream (live-stream.js). If that is not possible, the native
+// pipeline plays it.
 let _catchupHlsFailed = false;
+// The stream IDs with a .ts archive that Shaka Player cannot play
+const _catchupTsBad = new Set();
 function catchupExt() {
   return liveMseEngine() === 'shaka' && !_catchupHlsFailed ? 'm3u8' : 'ts';
 }
 /**
- * Plays the catch-up from its .ts URL on the native pipeline after Shaka
- * Player could not play the .m3u8 URL.
- * @param {string} url The .m3u8 URL of the catch-up.
+ * Tells if a URL is the .ts archive of the catch-up, and the app can play it.
+ * @param {string} url
+ * @return {boolean}
+ */
+function catchupTsPlays(url) {
+  return !!catchup && catchup.url === url && !isHlsUrl(url) && tsStreamsOn() &&
+      !!_xt && !!channels[catchup.chIdx] &&
+      !_catchupTsBad.has(channels[catchup.chIdx].streamId);
+}
+/**
+ * Makes the stream of the .ts archive, from the position of the catch-up.
+ * @param {string} url The URL of the catch-up.
+ * @param {function(!TsLiveStream, string, boolean)} onFail
+ * @param {function(number): boolean} canWait
+ * @return {!TsArchiveStream}
+ */
+function catchupTsStream(url, onFail, canWait) {
+  const c = catchup, ch = channels[c.chIdx], xt = _xt;
+  clearTimeout(c.timer);
+  c.moveTo = c.seekTo || 0;
+  return new TsArchiveStream(
+      url, pos => _xt === xt ? catchupPart(ch, c.prog, pos) : {url, from: 0},
+      c.dur, c.moveTo, onFail, canWait);
+}
+/**
+ * Loads the catch-up at catchup.seekTo.
+ * @param {!Object} c The catch-up.
+ */
+function catchupLoad(c) {
+  clearTimeout(c.timer);
+  umsNoteCurrentId();
+  if (loadLiveSource(c.url)) {
+    umsRelease(liveUms);
+    liveUms = null;
+  } else {
+    liveUmsRefresh();
+    catchupSeekOnLoad(c);
+  }
+  videoPlayer.play().catch(() => {});
+}
+/**
+ * Plays the catch-up from its .ts URL after Shaka Player could not play the
+ * .m3u8 URL, or on the native pipeline after the .ts URL failed.
+ * @param {string} url The URL of the catch-up.
  * @param {boolean=} hlsWorks True when the archive played as HLS before a
  *     network error. Then the next catch-ups use the .m3u8 URL again.
  */
 function catchupHlsFailed(url, hlsWorks = false) {
-  if (!hlsWorks) _catchupHlsFailed = true;
   const c = catchup;
-  c.url = url.replace(/\.m3u8$/, '.ts');
-  diagLog(
-      hlsWorks ?
-          'Catch-up: a network error stopped Shaka Player → .ts URL' :
-          'Catch-up: Shaka Player cannot play the archive as HLS → .ts URL');
+  if (isHlsUrl(url)) {
+    if (!hlsWorks) _catchupHlsFailed = true;
+    c.url = url.replace(/\.m3u8$/, '.ts');
+    diagLog(
+        hlsWorks ?
+            'Catch-up: a network error stopped Shaka Player → .ts URL' :
+            'Catch-up: Shaka Player cannot play the archive as HLS → .ts URL');
+    catchupLoad(c);
+    return;
+  }
+  c.moveTo = -1;
   umsNoteCurrentId();
   setNativeSrc(c.url);
   liveUmsRefresh();
@@ -319,9 +396,86 @@ function catchupSeekOnLoad(c) {
  * @param {string} url The URL that plays.
  */
 function catchupKeepPosition(url) {
-  if (catchup && catchup.url === url && videoPlayer.readyState >= 1 &&
-      videoPlayer.currentTime > 0)
-    catchup.seekTo = videoPlayer.currentTime;
+  if (!catchup || catchup.url !== url) return;
+  if (catchup.moveTo >= 0 ||
+      (videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0))
+    catchup.seekTo = catchupPos();
+}
+/**
+ * Gives the position in the program of a catch-up. The media time of a .ts
+ * archive starts at 0 where the download started, not at the program start.
+ * @return {number} The position (s).
+ */
+function catchupPos() {
+  // A seek that waits for its media
+  if (catchup.moveTo >= 0) return catchup.moveTo;
+  const s = catchupStream(), t = videoPlayer.currentTime || 0;
+  return s ? Math.max(0, s.base + t) : t;
+}
+/**
+ * Goes to a position when its media came.
+ * @param {!Object} c The catch-up.
+ * @param {!TsArchiveStream} s Its stream.
+ * @param {number} pos The position (s).
+ */
+function catchupWait(c, s, pos) {
+  clearTimeout(c.timer);
+  if (catchup !== c || catchupStream() !== s) return;
+  const end = Math.max(0, s.end - s.base - 1);
+  if (pos < s.end - 1 || s.finished) {
+    c.moveTo = -1;
+    videoPlayer.currentTime = Math.min(pos - s.base, end);
+    return;
+  }
+  c.moveTo = pos;
+  // The download waits because the memory is full: the media that waits must
+  // play
+  if (s.held) videoPlayer.currentTime = end;
+  c.timer = setTimeout(() => catchupWait(c, s, pos), 250);
+}
+// Short presses that go out of the buffer wait for this time. Then they open 1
+// connection, not 1 for each press.
+const CATCHUP_SEEK_WAIT_MS = 400;
+/**
+ * Goes to a position in the program of a catch-up.
+ * @param {number} pos The position (s).
+ */
+function catchupSeek(pos) {
+  const c = catchup, s = catchupStream();
+  if (!s) {
+    videoPlayer.currentTime = pos;
+    return;
+  }
+  pos = Math.max(0, Math.min(c.dur - 1, pos));
+  const t = pos - s.base, now = videoPlayer.currentTime || 0;
+  if (c.moveTo < 0) {
+    const b = videoPlayer.buffered;
+    let have = false;
+    for (let i = 0; i < b.length && !have; i++)
+      have = b.start(i) - 0.5 <= t && t < b.end(i) - 0.5;
+    // The media that waits in the memory of the app
+    const end = s.end - s.base - 1;
+    if (have || (t > now && (t <= end || s.finished))) {
+      videoPlayer.currentTime =
+          t > now ? Math.max(now, Math.min(t, end)) : Math.max(0, t);
+      return;
+    }
+    // A new connection starts at a full minute. It is of no use when the media
+    // of that minute comes already.
+    if (t > now && catchupPart(channels[c.chIdx], c.prog, pos).from <= s.end) {
+      catchupWait(c, s, pos);
+      return;
+    }
+  }
+  c.moveTo = pos;
+  clearTimeout(c.timer);
+  c.timer = setTimeout(() => {
+    if (catchup !== c || vodPlay.active || vodMode !== 'live') return;
+    c.seekTo = pos;
+    stopStallWatchdog();
+    catchupLoad(c);
+    startStallWatchdog();
+  }, CATCHUP_SEEK_WAIT_MS);
 }
 // Server timezone is needed for timeshift start times; cached loads skip the
 // auth call, so fetch it lazily
@@ -468,7 +622,9 @@ function startCatchup(chIdx, prog, startAt) {
     prog,
     url: catchupUrl(ch, prog),
     dur: (prog.stop - prog.start) / 1000,
-    seekTo: startAt > 0 ? startAt : 0
+    seekTo: startAt > 0 ? startAt : 0,
+    moveTo: -1,  // the position of a seek that waits for its media, or -1
+    timer: 0
   };
   videoPlayer.pause();
   umsNoteCurrentId();
