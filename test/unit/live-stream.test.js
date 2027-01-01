@@ -246,6 +246,28 @@ test('a stream that stops again and again goes to HLS', async () => {
   assert.strictEqual(app.run(`tsProvider('http://p/').bad`), 1);
 });
 
+test('only a stop of the picture counts as a bad connection', async () => {
+  const run = async (gap) => {
+    const app = await setup();
+    let r = await app.play(0);
+    await app.send(r, STREAM);
+    for (let i = 0; i < 4 && /^iptvts/.test(lastLoad(app)); i++) {
+      // The buffer is 1 s at the loss, and `gap` when new media comes
+      app.run(`var wait = 1; _tsStream._canWait = s => wait > s`);
+      r.close();
+      await app.flush();
+      await app.tick(1100);
+      if (!/^iptvts/.test(lastLoad(app))) break;
+      app.run(`wait = ${gap}; _tsStream._add({data: new Uint8Array(188),
+          start: _tsStream._end, duration: 1, discontinuity: false})`);
+      r = app.server.requests[app.server.requests.length - 1];
+    }
+    return lastLoad(app);
+  };
+  assert.match(await run(0.8), /^iptvts/);
+  assert.strictEqual(await run(0), HLS(1));
+});
+
 test('HLS for a provider is not for always', async () => {
   const app = await setup();
   app.run(`tsProvider('http://p/').bad = 2`);

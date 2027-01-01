@@ -1010,8 +1010,8 @@ function loadShakaSource(url) {
           (s, reason, refused) => {
             if (_tsStream === s) tsStreamFailed(url, reason, refused);
           },
-          () => videoPlayer.paused ||
-              stallBufferedEnd() - videoPlayer.currentTime > 3) :
+          secs => videoPlayer.paused ||
+              stallBufferedEnd() - videoPlayer.currentTime > secs) :
       null;
   const load =
       {url, uri: stream ? stream.playlistUrl : url, stream, n: ++_shakaLoads};

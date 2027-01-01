@@ -5388,6 +5388,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
             st.ts_playlists[id] >= 1,
         JSON.stringify(r));
   }
+  await page.evaluate(() => tsForgetFailures());
   const ts5 = await tsPlay(9005);
   check(
       'continuous stream: a provider with no fast start plays',

@@ -446,16 +446,23 @@ def ts_open(conn, sid):
 
     The server sees a closed connection only at its next write. Thus, this
     function first removes the streams whose client closed the connection. An
-    app that stops 1 stream and then starts the next one has a maximum of 1.
+    app that stops 1 stream and then starts the next one has a maximum of 1. On
+    the same computer, the close can come some ms after the new request.
     """
-    with lock:
-        for c in list(_ts_conns):
-            try:
-                if (select.select([c], [], [], 0)[0] and
-                        not c.recv(1, socket.MSG_PEEK)):
+    end = time.time() + 0.2
+    while True:
+        with lock:
+            for c in list(_ts_conns):
+                try:
+                    if (select.select([c], [], [], 0)[0] and
+                            not c.recv(1, socket.MSG_PEEK)):
+                        ts_close(c)
+                except (OSError, ValueError):
                     ts_close(c)
-            except (OSError, ValueError):
-                ts_close(c)
+            if not _ts_conns or time.time() > end:
+                break
+        time.sleep(0.01)
+    with lock:
         _ts_conns[conn] = sid
         stats['ts_open'][sid] = stats['ts_open'].get(sid, 0) + 1
         stats['ts_max'] = max(stats['ts_max'], len(_ts_conns))

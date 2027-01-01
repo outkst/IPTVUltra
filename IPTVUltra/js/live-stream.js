@@ -27,11 +27,13 @@ const TS_STALL_TICKS = 8;       // seconds without data, then a new connection
 const TS_RETRY_MS = [0, 1000, 2000, 4000, 8000];
 const TS_GOOD_MS = 30 * 1000;
 // A stream that stops again and again is not good, also when each connection
-// sends media: more than TS_MAX_LOSSES in 1 minute, or TS_MAX_DRY times with
-// no sufficient buffer in TS_DRY_MS.
+// sends media: more than TS_MAX_LOSSES in 1 minute, or the picture stopped
+// TS_MAX_DRY times in TS_DRY_MS.
 const TS_MAX_LOSSES = 8;
 const TS_MAX_DRY = 2;
 const TS_DRY_MS = 5 * 60 * 1000;
+const TS_DRY_SECS = 0.3;  // the picture stops when the buffer is shorter
+const TS_WAIT_SECS = 3;   // a buffer for a new connection
 // The memory for segments that Shaka Player did not get (a long pause). At
 // this limit, the download stops. It starts again when most of them played.
 const TS_WAITING_BYTES = 48 * 1000 * 1000;
@@ -136,8 +138,8 @@ class TsLiveStream {
    * @param {string} url The URL of the .ts stream.
    * @param {function(!TsLiveStream, string, boolean)} onFail Gets the reason,
    *     and true when a new try cannot help.
-   * @param {function(): boolean} canWait Tells if the picture continues
-   *     without the stream for some seconds (a pause, or a buffer).
+   * @param {function(number): boolean} canWait Tells if the picture continues
+   *     without the stream for a number of seconds (a pause, or a buffer).
    */
   constructor(url, onFail, canWait) {
     this.id = ++_tsStreams;
@@ -162,8 +164,9 @@ class TsLiveStream {
     this._tries = 0;
     this._same = 0;      // the connections that sent only old media
     this._losses = [];   // the times of the connections that stopped
-    this._dry = [];      // the times when the buffer was not sufficient
-    this._lossSeq = -1;
+    this._dry = [];      // the times when the picture stopped
+    this._lossSeq = -1;  // the segment after the last loss
+    this._drySeq = -1;
     this._retryTimer = 0;
     this._idle = 0;
     this._cutter = null;
@@ -338,7 +341,7 @@ class TsLiveStream {
     // Before the first picture, HLS is faster than many new tries
     const limit = this._seq ? TS_RETRY_MS.length : 2;
     if (this._tries >= limit) {
-      if (!this._seq || !this._canWait()) {
+      if (!this._seq || !this._canWait(TS_WAIT_SECS)) {
         // The provider counts the connection of the previous channel longer
         // than the app can wait
         if (!this._seq && refused && tsProvider(this.url).played)
@@ -356,6 +359,18 @@ class TsLiveStream {
   }
 
   /**
+   * Counts 1 time for each loss that the picture stopped: at the loss, or
+   * before the new connection sent new media.
+   */
+  _noteDry() {
+    if (this._drySeq === this._lossSeq || this._canWait(TS_DRY_SECS)) return;
+    this._drySeq = this._lossSeq;
+    const now = performance.now();
+    this._dry = this._dry.filter(t => now - t < TS_DRY_MS);
+    this._dry.push(now);
+  }
+
+  /**
    * Counts a connection that sent new media and stopped.
    * @return {boolean} True when the stream stops again and again.
    */
@@ -367,10 +382,7 @@ class TsLiveStream {
     const now = performance.now();
     this._losses = this._losses.filter(t => now - t < 60 * 1000);
     this._losses.push(now);
-    if (!this._canWait()) {
-      this._dry = this._dry.filter(t => now - t < TS_DRY_MS);
-      this._dry.push(now);
-    }
+    this._noteDry();
     return this._losses.length > TS_MAX_LOSSES ||
         this._dry.length >= TS_MAX_DRY;
   }
@@ -419,6 +431,7 @@ class TsLiveStream {
     // that the stream is good. The next wait is 1 s, not 0.
     this._tries = Math.min(this._tries, 1);
     this._same = 0;
+    if (this._seq && this._seq === this._lossSeq) this._noteDry();
     if (this._seq < TS_CAPTION_SEGMENTS) {
       let found = _tsCaptions.get(this.url);
       if (!found) _tsCaptions.set(this.url, found = new Set());
