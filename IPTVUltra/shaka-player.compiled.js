@@ -6,8 +6,8 @@
 */
 /*
  IPTV Ultra changed 2 expressions of this file (v5.3.2), so that a channel
- starts with 1 segment download. test/shaka_changes.js examines them. For the
- reasons, see "Changes to Shaka Player" in README.md.
+ starts with 1 segment download. test/unit/shaka-changes.test.js examines them.
+ For the reasons, see "Changes to Shaka Player" in README.md.
 */
 (function(){var innerGlobal=typeof window!="undefined"?window:global;var exportTo={};(function(window,global,module){/*
  @license

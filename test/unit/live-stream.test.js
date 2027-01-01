@@ -184,14 +184,78 @@ test('a busy provider gets 1 more try, then HLS', async () => {
   assert.strictEqual(app.server.requests.length, before + 1);
 });
 
-test('no picture in 15 s: HLS', async () => {
+test('no picture: HLS after 5 s without data, 15 s with data', async () => {
   const app = await setup();
   const r = await app.play(0);
-  await app.tick(7000);
+  await app.tick(4000);
   assert.strictEqual(lastLoad(app).slice(0, 6), 'iptvts');
-  await app.tick(9000);
+  await app.tick(1500);
   assert.strictEqual(lastLoad(app), HLS(1));
   assert.ok(r.aborted);
+  // A slow link: some media came
+  const next = async (i) => {
+    await app.play(i);
+    await app.tick(400);  // a quick change waits
+    return app.server.requests[app.server.requests.length - 1];
+  };
+  const b = await next(1);
+  await app.send(b, STREAM.subarray(0, 188 * 20));
+  for (let i = 0; i < 7; i++) {
+    await app.tick(1000);
+    await app.send(b, STREAM.subarray(188 * (20 + i), 188 * (21 + i)));
+  }
+  assert.strictEqual(lastLoad(app).slice(0, 6), 'iptvts');
+  // Key frames far apart: 5 s of media and no end of the first segment
+  const c = await next(2);
+  await app.send(c, STREAM.subarray(0, 188 * 20));
+  app.run(`Object.defineProperty(_tsStream._cutter, 'mediaSecs', {value: 5})`);
+  await app.tick(5500);
+  assert.strictEqual(lastLoad(app), HLS(3));
+  assert.strictEqual(app.run(`tsProvider('http://p/').bad`), 1);
+});
+
+test('a text page from a provider that played gets 1 more try', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  const r = await app.play(1);
+  const page = new TextEncoder().encode('<html>busy</html>'.repeat(5000));
+  await app.send(r, page);
+  assert.match(lastLoad(app), /^iptvts/);
+  await app.tick(1100);
+  assert.strictEqual(app.server.requests.length, 3);
+  await app.send(app.server.requests[2], page);
+  assert.strictEqual(lastLoad(app), HLS(2));
+  // Not for always
+  assert.ok(app.run(`_tsRefused.get('${HLS(2)}') < Infinity`));
+});
+
+test('a stream that stops again and again goes to HLS', async () => {
+  const app = await setup();
+  let r = await app.play(0);
+  await app.send(r, STREAM);
+  for (let i = 0; i < 12 && /^iptvts/.test(lastLoad(app)); i++) {
+    app.run(`_tsStream._add({data: new Uint8Array(188),
+        start: _tsStream._end, duration: 1, discontinuity: false})`);
+    r.close();
+    await app.flush();
+    await app.tick(1100);
+    r = app.server.requests[app.server.requests.length - 1];
+  }
+  assert.strictEqual(lastLoad(app), HLS(1));
+  assert.ok(app.server.requests.length <= 10);
+  assert.strictEqual(app.run(`tsProvider('http://p/').bad`), 1);
+});
+
+test('HLS for a provider is not for always', async () => {
+  const app = await setup();
+  app.run(`tsProvider('http://p/').bad = 2`);
+  assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
+  await app.tick(9 * 60000);
+  assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
+  await app.tick(2 * 60000);
+  assert.ok(app.run(`tsLiveUrl('${HLS(1)}')`));
+  app.run(`tsProvider('http://p/').bad++`);
+  assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
 });
 
 test('a new connection continues without the media it sent', async () => {
@@ -234,9 +298,18 @@ test('a stream that sends the same clip again goes to HLS', async () => {
   a.close();
   await app.flush();
   await app.tick(10);
-  await app.send(app.server.requests[1], STREAM);
+  // A connection with no media is not the same clip
+  app.server.requests[1].send(new Uint8Array(188));
   app.server.requests[1].close();
   await app.flush();
+  await app.tick(1100);
+  for (const i of [2, 3]) {
+    assert.match(lastLoad(app), /^iptvts/);
+    await app.send(app.server.requests[i], STREAM);
+    app.server.requests[i].close();
+    await app.flush();
+    await app.tick(4100);
+  }
   assert.strictEqual(lastLoad(app), HLS(1));
   // The black picture of an event, after a redirect
   const b = await setup(() => ({url: 'http://p/a/black.ts'}));
@@ -316,6 +389,90 @@ test('captions come in a multivariant playlist', async () => {
       text,
       /NAME="CC1",INSTREAM-ID="CC1"\n.*NAME="svc1",INSTREAM-ID="SERVICE1"/);
   assert.match(text, /\/media\.m3u8\n$/);
+});
+
+test('the type of the first playlist stays', async () => {
+  // The stub of Shaka Player gets the first playlist
+  const first = async (ids) => {
+    const app = await setup();
+    const r = await app.play(0);
+    app.run(`_tsCaptions.set(_tsStream.url, new Set(${JSON.stringify(ids)}));
+        var first = null, media = null;
+        Net.schemes.iptvts(_tsStream.playlistUrl)
+            .promise.then(r => first = r.data);`);
+    await app.send(r, STREAM);
+    return app;
+  };
+  // Captions at the start: the media playlist comes with no wait
+  const a = await first(['CC1']);
+  assert.match(a.run('first'), /INSTREAM-ID="CC1"/);
+  a.run(`Net.schemes.iptvts(_tsStream.playlistUrl.replace('index', 'media'))
+      .promise.then(r => media = r.data)`);
+  await a.flush();
+  assert.match(a.run('media'), /#EXTINF/);
+  // Captions after the start: an update stays a media playlist, and the menu
+  // has the captions
+  const b = await first([]);
+  assert.match(b.run('first'), /#EXTINF/);
+  b.run(`_tsCaptions.get(_tsStream.url).add('SERVICE1').add('CC1');
+      _tsStream._served = -1`);
+  const p = b.playlist();
+  await b.flush();
+  assert.match(p.text(), /#EXTINF/);
+  assert.strictEqual(
+      b.run(`tsLateCaptions([{originalTextId: 'CC1'}]).join()`), 'svc1');
+});
+
+test('Shaka Player reads the codecs, and has no time limit', async () => {
+  const app = await setup();
+  assert.strictEqual(
+      app.run(`[shakaConfig(300, false, true), shakaConfig(300)].map(c => [
+        c.manifest.hls.disableCodecGuessing,
+        c.manifest.retryParameters.connectionTimeout === 0,
+        c.streaming.rebufferingGoal].join()).join(' ')`),
+      'true,true,0.5 false,false,2');
+});
+
+test('the clock can start again at 0 between 2 segments', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.run(`_tsStream._end = TS_WRAP_SECS - 0.0001;
+      _tsStream._add({data: new Uint8Array(188), start: 0, duration: 1,
+        discontinuity: false})`);
+  assert.strictEqual(
+      app.run('_tsStream._segments[_tsStream._segments.length - 1]' +
+          '.discontinuity'),
+      false);
+});
+
+test('a failure in a pause waits until you resume', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.video.pause();
+  app.run(`_tsStream._fail('x', false)`);
+  await app.flush();
+  assert.match(lastLoad(app), /^iptvts/);
+  app.video.paused = false;
+  app.video.dispatchEvent({type: 'play'});
+  await app.flush();
+  assert.strictEqual(lastLoad(app), HLS(1));
+});
+
+test('go to live after the download stopped loads the channel', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.run(`_tsStream.full = true; liveGoLive()`);
+  await app.flush();
+  assert.strictEqual(app.server.requests.length, 2);
+});
+
+test('an empty video buffer goes to HLS, not to native', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.run(`liveEngine.segments = 3; shakaNoVideo()`);
+  await app.flush();
+  assert.strictEqual(lastLoad(app), HLS(1));
+  assert.strictEqual(app.run('_hlsBroken.size'), 0);
 });
 
 test('an error of Shaka Player in the stream goes to HLS first', async () => {

@@ -837,12 +837,21 @@ function shakaConfig(secs, archive = false, stream = false) {
     },
     manifest: {
       updatePeriod: -1,  // the time between 2 segments
-      retryParameters: SHAKA_RETRY,
+      // The playlist of a continuous stream waits for the next segment: no
+      // limit for the time (a long pause, or a new connection)
+      retryParameters: stream ? Object.assign({}, SHAKA_RETRY, {
+        timeout: 0,
+        stallTimeout: 0,
+        connectionTimeout: 0
+      }) :
+                                SHAKA_RETRY,
       // The seek range of a live stream is the playlist window. The buffer
       // behind the playhead must stay seekable, and the playhead must not go
       // back to the live edge by itself.
       availabilityWindowOverride: secs * 2,
-      hls: {liveSegmentsDelay: 3}
+      // The multivariant playlist of a continuous stream has no CODECS. With
+      // no guess, Shaka Player reads the codecs in the segment.
+      hls: {liveSegmentsDelay: 3, disableCodecGuessing: stream}
     }
   };
 }
@@ -876,8 +885,9 @@ function shakaSelectText(p, track) {
 // (the native pipeline, hls.js, or VOD).
 let _shakaPlayer = null;
 // The load that plays ({url, uri, stream, n}). `uri` is the URL that Shaka
-// Player gets: the URL of the channel, or the playlist of a continuous stream. The response filter compares it after each
-// wait, because the player is the same for each channel.
+// Player gets: the URL of the channel, or the playlist of a continuous stream.
+// The response filter compares it after each wait, because the player is the
+// same for each channel.
 let _shakaLoad = null;
 let _shakaLoads = 0;
 // A new load of Shaka Player waits until the previous load stops, and Shaka

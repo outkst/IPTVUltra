@@ -3241,6 +3241,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     await sleep(400);
     await page.evaluate(() => {
       window.__ums.calls.length = 0;
+      // The mock has no media for this channel. A retry would start the tracks
+      // again during the checks.
+      ERROR_RETRY_MS = 60000;
       zapChannel(1);
     });
     await page.waitForFunction(
@@ -3315,6 +3318,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
                     window.__ums.calls.filter(c => c[0] === 'setSubtitleEnable')
                         .pop() ||
                     [])[1])));
+    await page.evaluate(() => {
+      ERROR_RETRY_MS = 500;
+    });
     await back();
     await back();
     check(
@@ -5369,8 +5375,10 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   check(
       'continuous stream: it continues when the provider closes the connection',
       ts4.stream && ts4.t >= 12 && ts4s.ts_total['9004'] >= 2 &&
-          ts4s.ts_open['9004'] <= 1 && !ts4s.ts_open['9001'],
-      JSON.stringify({ts4, total: ts4s.ts_total, open: ts4s.ts_open}));
+          ts4s.ts_open['9004'] <= 1 && !ts4s.ts_open['9001'] &&
+          ts4s.ts_max <= 1,
+      JSON.stringify(
+          {ts4, total: ts4s.ts_total, open: ts4s.ts_open, max: ts4s.ts_max}));
   for (const [id, why] of [[9002, 'HTTP 403'], [9003, 'a playlist']]) {
     const r = await tsPlay(id);
     const st = await stats();
@@ -5382,8 +5390,8 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   }
   const ts5 = await tsPlay(9005);
   check(
-      'continuous stream: a provider with no fast start plays', ts5.t >= 1,
-      JSON.stringify(ts5));
+      'continuous stream: a provider with no fast start plays',
+      ts5.stream && ts5.t >= 1, JSON.stringify(ts5));
   // The app stops the download: an account can have only 1 connection
   await page.evaluate(() => {
     videoPlayer.pause();

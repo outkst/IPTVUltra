@@ -10,7 +10,7 @@ Use these commands:
 cd test
 npm install
 python mock_server.py 3000      # terminal 1: mock provider (user/pass) + app at http://localhost:8765
-node e2e.js                     # terminal 2: 345 checks, exit code 1 on a failure
+node e2e.js                     # terminal 2: the checks, exit code 1 on a failure
 node load_order.js              # no server necessary: the load order of IPTVUltra/js/
 node unit/run.js                # no server or browser necessary: the unit tests
 ```
