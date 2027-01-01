@@ -737,6 +737,7 @@ const vodPlay = {
   audioManual: false,
   tracksFocus: 0,
   tracksItems: [],
+  tracksWant: '',  // the label of the row that gets the focus after a load
   ums: null,  // webOS media-service pipeline info: { mediaId, sub, subTracks,
               // audioTracks, video, selectedSub, selectedAudio, keys }
   syncMs: 0

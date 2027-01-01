@@ -271,14 +271,117 @@ test('only a stop of the picture counts as a bad connection', async () => {
 
 test('HLS for a provider is not for always', async () => {
   const app = await setup();
-  app.run(`tsProvider('http://p/').bad = 2`);
+  const bad = (i) => app.run(`tsProviderCount('${HLS(i)}', 'bad')`);
+  bad(1);
+  bad(1);  // the same channel again
+  assert.ok(app.run(`tsLiveUrl('${HLS(1)}')`));
+  bad(2);
   assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
   await app.tick(9 * 60000);
   assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
   await app.tick(2 * 60000);
   assert.ok(app.run(`tsLiveUrl('${HLS(1)}')`));
-  app.run(`tsProvider('http://p/').bad++`);
+  bad(3);
   assert.strictEqual(app.run(`tsLiveUrl('${HLS(1)}')`), '');
+});
+
+test('good playback removes the bad results of a provider', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  app.run(`tsProviderCount('${HLS(2)}', 'bad');
+      _tsStream._canWait = () => true`);
+  const play = async (min) => {
+    for (let i = 0; i < min * 60; i++) {
+      app.run('_tsStream._idle = 0; videoPlayer.currentTime += 1');
+      await app.tick(1000);
+    }
+    return app.run(`tsProvider('http://p/').bad`);
+  };
+  assert.strictEqual(await play(4), 1);
+  assert.strictEqual(await play(2), 0);
+});
+
+/** MPEG-TS packets with no data. */
+const NULLS = new Uint8Array(188 * 20).fill(255);
+for (let i = 0; i < NULLS.length; i += 188) NULLS.set([0x47, 0x1f, 255, 16], i);
+
+test('a start with no more media goes to HLS', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  for (let k = 0; !app.run('_tsStream._seq'); k += 188 * 8) {
+    await app.send(r, STREAM.subarray(k, k + 188 * 8));
+    await app.tick(40);
+  }
+  assert.strictEqual(app.run('_tsStream._started'), false);
+  for (let i = 0; i < 16 && !r.aborted; i++) {
+    await app.send(r, NULLS);
+    await app.tick(1000);
+  }
+  assert.strictEqual(lastLoad(app), HLS(1));
+  // The same after the app was hidden during the start
+  const b = await setup();
+  await b.play(0);
+  await b.tick(2000);
+  for (const hidden of [true, false]) {
+    b.document.hidden = hidden;
+    b.document.dispatchEvent({type: 'visibilitychange'});
+    await b.tick(6000 * hidden);
+  }
+  const r2 = b.server.requests[1];
+  for (let i = 0; i < 16 && !r2.aborted; i++) {
+    await b.send(r2, NULLS);
+    await b.tick(1000);
+  }
+  assert.strictEqual(lastLoad(b), HLS(1));
+});
+
+test('the start of a channel with captions counts 1 time', async () => {
+  const app = await setup();
+  app.run(`_tsCaptions.set('http://p/live/u/p/1.ts', new Set(['CC1']))`);
+  const r = await app.play(0);
+  app.run(`Net.schemes.iptvts(_tsStream.playlistUrl).promise.then(() =>
+      Net.schemes.iptvts(_tsStream.playlistUrl.replace('index', 'media')))`);
+  const step = Math.ceil(STREAM.length / 24);
+  for (let k = 0; k < 24; k++) {
+    await app.send(r, STREAM.subarray(k * step, (k + 1) * step));
+    await app.tick(250);
+  }
+  assert.strictEqual(app.run(`tsProvider('http://p/').slow`), 1);
+});
+
+test('media in large parts is not a dead connection', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  for (const full of [true, false]) {
+    app.run(`_tsStream._canWait = () => ${full}`);
+    await app.tick(6000);
+    await app.send(r, NULLS);
+  }
+  assert.strictEqual(r.aborted, false);
+  await app.tick(9000);
+  assert.strictEqual(r.aborted, true);
+});
+
+test('the track menu keeps its focus during a load', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.run(`audios = [{id: 1, language: 'en', label: '', active: true},
+        {id: 2, language: 'es', label: '', active: false}];
+      livePlayer.active = true;
+      _tsCaptions.get(_tsStream.url).add('CC1');
+      openVodTracks();
+      moveVodTracksFocus(1)`);
+  const focus = () => app.run('vodPlay.tracksItems[vodPlay.tracksFocus].label');
+  assert.strictEqual(focus(), 'Closed captions (CC1)');
+  app.run('var all = audios; audios = []; activateVodTrack()');
+  await app.flush();
+  app.run(`_shakaPlayer.fire('trackschanged')`);
+  app.run(`audios = all; texts = [{id: 9, language: 'CC1',
+        originalTextId: 'CC1', mimeType: 'application/cea-608'}];
+      _shakaPlayer.fire('trackschanged')`);
+  assert.strictEqual(focus(), 'Closed captions (CC1)');
 });
 
 test('a new connection continues without the media it sent', async () => {
@@ -472,7 +575,8 @@ test('the clock can start again at 0 between 2 segments', async () => {
       _tsStream._add({data: new Uint8Array(188), start: 0, duration: 1,
         discontinuity: false})`);
   assert.strictEqual(
-      app.run('_tsStream._segments[_tsStream._segments.length - 1]' +
+      app.run(
+          '_tsStream._segments[_tsStream._segments.length - 1]' +
           '.discontinuity'),
       false);
 });

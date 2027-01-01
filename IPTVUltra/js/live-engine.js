@@ -1215,7 +1215,7 @@ function tsStreamFailed(url, reason, refused) {
     return;
   }
   _tsRefused.set(url, refused ? Infinity : Date.now() + TS_REFUSED_MS);
-  if (!stream.played) tsProvider(url).failed++;
+  if (!stream.played) tsProviderCount(url, 'failed');
   _tsToHls = true;
   loadLiveSource(url);
   _tsToHls = false;

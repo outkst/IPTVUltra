@@ -21,8 +21,10 @@ const TS_START_MS = 15 * 1000;  // no segment after this time: play as HLS
 // when its key frames are far apart: it does not get better.
 const TS_NO_DATA_MS = 5 * 1000;
 const TS_LONG_GOP_SECS = 4;
-const TS_STALL_TICKS = 8;       // seconds without data, then a new connection
-const TS_STALL_DRY_TICKS = 4;   // the same, when the buffer is almost empty
+const TS_STALL_TICKS = 8;  // seconds without data, then a new connection
+// The same, when the picture stops soon. A provider that sends the media in
+// large parts gets more time.
+const TS_STALL_DRY_TICKS = 4;
 // The waits before each new connection of a stream that stopped. Data for
 // TS_GOOD_MS restores the full number of connections.
 const TS_RETRY_MS = [0, 1000, 2000, 4000, 8000];
@@ -34,7 +36,8 @@ const TS_MAX_LOSSES = 8;
 const TS_MAX_DRY = 2;
 const TS_DRY_MS = 5 * 60 * 1000;
 const TS_DRY_SECS = 0.6;  // Shaka Player stops the picture at 0.5 s
-const TS_WAIT_SECS = 3;   // a buffer for a new connection
+const TS_STALL_DRY_SECS = 1;
+const TS_WAIT_SECS = 3;  // a buffer for a new connection
 // The memory for segments that Shaka Player did not get (a long pause). At
 // this limit, the download stops. It starts again when most of them played.
 const TS_WAITING_BYTES = 48 * 1000 * 1000;
@@ -62,33 +65,61 @@ const TS_WRAP_SECS = TS_WRAP / TS_CLOCK;
 // A refused channel plays as HLS until the time in this map
 const _tsRefused = new Map();
 const TS_REFUSED_MS = 5 * 60 * 1000;
-// The origin of the provider -> {played, failed, slow, bad, hlsUntil}. All its
-// channels play as HLS for TS_PROVIDER_MS after one of these results:
+// The origin of the provider -> its state (see tsProvider). All its channels
+// play as HLS for TS_PROVIDER_MS after one of these results:
 // - TS_PROVIDER_FAILS channels failed and no channel played: the provider has
 //   no .ts streams, or a different device uses the account.
 // - TS_PROVIDER_SLOW channels started in real time: HLS starts faster.
 // - TS_PROVIDER_BAD channels stopped again and again, were refused at the
-//   start, or had their key frames far apart.
+//   start, or had their key frames far apart. TS_BAD_RESET_MS of good playback
+//   sets this count to 0.
 const _tsProviders = new Map();
 const TS_PROVIDER_FAILS = 3;
 const TS_PROVIDER_SLOW = 2;
 const TS_PROVIDER_BAD = 2;
 const TS_PROVIDER_MS = 10 * 60 * 1000;
+const TS_BAD_RESET_MS = 5 * 60 * 1000;
 const TS_REAL_TIME = 1.2;  // media seconds in 1 s: not faster than real time
 
 /**
  * Gives the state of a provider.
  * @param {string} url A URL of the provider.
  * @return {{played: boolean, failed: number, slow: number, bad: number,
- *     hlsUntil: number}}
+ *     badUrl: string, hlsUntil: number}}
  */
 function tsProvider(url) {
   const origin = url.replace(/^(\w+:\/\/[^/]+).*$/, '$1');
   let p = _tsProviders.get(origin);
   if (!p)
-    _tsProviders.set(
-        origin, p = {played: false, failed: 0, slow: 0, bad: 0, hlsUntil: 0});
+    _tsProviders.set(origin, p = {
+      played: false,
+      failed: 0,
+      slow: 0,
+      bad: 0,
+      badUrl: '',
+      hlsUntil: 0
+    });
   return p;
+}
+/**
+ * Counts a bad result of a provider.
+ * @param {string} url The URL of the channel.
+ * @param {string} what The count: 'failed', 'slow', or 'bad'.
+ */
+function tsProviderCount(url, what) {
+  const p = tsProvider(url);
+  if (what === 'bad') {
+    if (p.badUrl === url) return;  // the same channel again
+    p.badUrl = url;
+  }
+  p[what]++;
+  if (p.hlsUntil ||
+      !((!p.played && p.failed >= TS_PROVIDER_FAILS) ||
+        p.slow >= TS_PROVIDER_SLOW || p.bad >= TS_PROVIDER_BAD))
+    return;
+  p.hlsUntil = Date.now() + TS_PROVIDER_MS;
+  diagLog(`The channels of this provider play as HLS for 10 minutes (${
+      p.failed} failed, ${p.slow} slow, ${p.bad} not stable)`);
 }
 /**
  * Tells if the channels of a provider play as HLS at this time.
@@ -97,18 +128,15 @@ function tsProvider(url) {
  */
 function tsProviderHls(url) {
   const p = tsProvider(url);
-  if (p.hlsUntil) {
-    if (Date.now() < p.hlsUntil) return true;
-    // 1 new try: the same result again starts the time again
-    p.hlsUntil = 0;
-    p.failed = Math.min(p.failed, TS_PROVIDER_FAILS - 1);
-    p.slow = Math.min(p.slow, TS_PROVIDER_SLOW - 1);
-    p.bad = Math.min(p.bad, TS_PROVIDER_BAD - 1);
-  }
-  if ((!p.played && p.failed >= TS_PROVIDER_FAILS) ||
-      p.slow >= TS_PROVIDER_SLOW || p.bad >= TS_PROVIDER_BAD)
-    p.hlsUntil = Date.now() + TS_PROVIDER_MS;
-  return p.hlsUntil > 0;
+  if (!p.hlsUntil) return false;
+  if (Date.now() < p.hlsUntil) return true;
+  // 1 new try: the same result again starts the time again
+  p.hlsUntil = 0;
+  p.failed = Math.min(p.failed, TS_PROVIDER_FAILS - 1);
+  p.slow = Math.min(p.slow, TS_PROVIDER_SLOW - 1);
+  p.bad = Math.min(p.bad, TS_PROVIDER_BAD - 1);
+  p.badUrl = '';
+  return false;
 }
 /**
  * Gives the URL of the continuous stream of a live channel.
@@ -156,6 +184,7 @@ class TsLiveStream {
     this.full = false;
     this._segments = [];  // {seq, data, start, duration, discontinuity, sent}
     this._seq = 0;
+    this._started = false;      // true after the first playlist
     this._main = null;          // the first playlist (see firstPlaylist)
     this._removedBreaks = 0;    // the discontinuities before the first segment
     this._served = -1;          // the last segment of the last playlist
@@ -170,6 +199,7 @@ class TsLiveStream {
     this._drySeq = -1;
     this._retryTimer = 0;
     this._idle = 0;
+    this._longestIdle = 0;
     this._cutter = null;
     this._firstByteAt = 0;
     this._addAt = 0;  // the time of the last segment of the cutter
@@ -186,30 +216,37 @@ class TsLiveStream {
   /** Opens the stream. */
   start() {
     if (this._stopped || this.connections) return;
-    this._startTimer = setTimeout(() => {
-      const secs = this._firstByteAt && this._cutter ?
-          this._cutter.mediaSecs :
-          0;
-      if (secs > TS_LONG_GOP_SECS) tsProvider(this.url).bad++;
-      if (!this._firstByteAt || secs > TS_LONG_GOP_SECS) {
-        this._noPicture();
-        return;
-      }
-      this._startTimer = setTimeout(
-          () => this._noPicture(), TS_START_MS - TS_NO_DATA_MS);
-    }, TS_NO_DATA_MS);
+    this._limitStart();
     this._tick = setInterval(() => {
       if (!this._abort) return;
+      if (this._firstByteAt &&
+          performance.now() - this._firstByteAt > TS_BAD_RESET_MS) {
+        const p = tsProvider(this.url);
+        p.bad = 0;
+        p.badUrl = '';
+      }
       if (++this._idle >= TS_STALL_TICKS ||
-          (this._seq && this._idle >= TS_STALL_DRY_TICKS &&
-           !this._canWait(TS_WAIT_SECS)))
+          (this._seq &&
+           this._idle >= Math.max(TS_STALL_DRY_TICKS, this._longestIdle + 2) &&
+           !this._canWait(TS_STALL_DRY_SECS)))
         this._lost('no data');
     }, 1000);
     this._connect();
   }
 
-  _noPicture() {
-    if (!this._seq && !this._hidden) this._fail('no picture', false);
+  /** Limits the time to the first playlist. */
+  _limitStart() {
+    const fail = () => this._fail('no picture', false);
+    this._startTimer = setTimeout(() => {
+      const secs = !this._seq && this._firstByteAt && this._cutter ?
+          this._cutter.mediaSecs :
+          0;
+      if (secs > TS_LONG_GOP_SECS) tsProviderCount(this.url, 'bad');
+      if (!this._firstByteAt || secs > TS_LONG_GOP_SECS)
+        fail();
+      else
+        this._startTimer = setTimeout(fail, TS_START_MS - TS_NO_DATA_MS);
+    }, TS_NO_DATA_MS);
   }
 
   /** Stops the download and removes the segments. */
@@ -233,6 +270,7 @@ class TsLiveStream {
     if (this._stopped || this._hidden) return;
     this._hidden = true;
     clearTimeout(this._retryTimer);
+    clearTimeout(this._startTimer);
     this._disconnect();
   }
 
@@ -241,6 +279,7 @@ class TsLiveStream {
     if (this._stopped || !this._hidden) return;
     this._hidden = false;
     this._tries = 0;
+    if (!this._started) this._limitStart();
     if (!this.full) this._connect();
   }
 
@@ -303,6 +342,8 @@ class TsLiveStream {
         if (this._abort !== abort) return;
         if (done) break;
         if (!value.length) continue;
+        if (this._firstByteAt)
+          this._longestIdle = Math.max(this._longestIdle, this._idle);
         this._idle = 0;
         this.bytes += value.length;
         if (!this._firstByteAt)
@@ -347,7 +388,7 @@ class TsLiveStream {
       // The provider counts the connection of the previous channel longer than
       // the app can wait
       if (!this._seq && refused && tsProvider(this.url).played)
-        tsProvider(this.url).bad++;
+        tsProviderCount(this.url, 'bad');
       this._fail(reason, false);
       return;
     }
@@ -364,7 +405,7 @@ class TsLiveStream {
 
   /** @param {string} reason The reason of the last loss. */
   _failAgain(reason) {
-    tsProvider(this.url).bad++;
+    tsProviderCount(this.url, 'bad');
     this._fail(`${reason}, again and again`, false);
   }
 
@@ -433,10 +474,7 @@ class TsLiveStream {
       if (Math.abs(gap) > 0.1) discontinuity = true;
     }
     this._end = (s.start + s.duration) % TS_WRAP_SECS;
-    if (!this._seq) {
-      clearTimeout(this._startTimer);
-      tsProvider(this.url).played = true;
-    }
+    if (!this._seq) tsProvider(this.url).played = true;
     // Some providers close each connection after some minutes: new media shows
     // that the stream is good. The next wait is 1 s, not 0.
     this._tries = Math.min(this._tries, 1);
@@ -498,7 +536,11 @@ class TsLiveStream {
   /** Answers the playlist requests when there is a new segment. */
   _answer() {
     if (!this._waiting.size || this._seq - 1 <= this._served) return;
-    if (this._served < 0 && !this._ready()) return;
+    if (!this._started) {
+      if (!this._ready()) return;
+      this._started = true;
+      clearTimeout(this._startTimer);
+    }
     const text = this._playlist();
     this._served = this._seq - 1;
     for (const w of this._waiting) w.resolve(text);
@@ -522,8 +564,8 @@ class TsLiveStream {
       p.slow = 0;
     else if (this._slowLink())
       diagLog('Continuous stream: the network is not faster than the channel');
-    else if (++p.slow === TS_PROVIDER_SLOW)
-      diagLog('The provider has no fast start: the channels play as HLS');
+    else
+      tsProviderCount(this.url, 'slow');
     return true;
   }
 

@@ -1049,6 +1049,7 @@ function renderVodTracks() {
   if (f) f.scrollIntoView({block: 'nearest'});
 }
 function moveVodTracksFocus(dir) {
+  vodPlay.tracksWant = '';
   const items = vodPlay.tracksItems;
   let i = vodPlay.tracksFocus;
   do {
@@ -1245,7 +1246,19 @@ function applyShakaTrackPrefs() {
   }
   updateVodTracksHint();
   // The tracks of a channel that loads come after the menu opened
-  if (vodTracksOpen()) renderVodTracks();
+  if (vodTracksOpen()) renderVodTracksAgain();
+}
+/** Shows the open menu again, with the focus on the same track. */
+function renderVodTracksAgain() {
+  const was = vodPlay.tracksItems[vodPlay.tracksFocus];
+  const label = vodPlay.tracksWant || (was && was.label);
+  renderVodTracks();
+  const i = vodPlay.tracksItems.findIndex(it => it.kind && it.label === label);
+  if (i < 0) return;
+  vodPlay.tracksWant = '';
+  if (i === vodPlay.tracksFocus) return;
+  vodPlay.tracksFocus = i;
+  renderVodTracks();
 }
 // Settings language preferences applied to hls.js renditions when a channel
 // announces them
@@ -1291,6 +1304,7 @@ function activateVodTrack() {
   if (it.tsCaption) {
     // Shaka Player gets the captions when it loads the channel again
     _livePick.sub = tsCaptionKeys(it.tsCaption);
+    vodPlay.tracksWant = it.label;
     reloadStream(false, 'captions');
     return;
   }
