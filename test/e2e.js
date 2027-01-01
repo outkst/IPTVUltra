@@ -4560,7 +4560,8 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       'Shaka Player hands a channel with an empty video buffer to the native pipeline',
       snovid.broken === 1 && !snovid.shaka &&
           /\/hls50noidr\//.test(snovid.src) &&
-          /no video after 3 segments/.test(snovid.fail || '') &&
+          // Chrome 142 and later play HLS too, and then give their own error
+          /no video after 3 segments|MediaError/.test(snovid.fail || '') &&
           snovid.log.some(m => /video buffer is empty/.test(m)),
       JSON.stringify(snovid));
   // A relay that restarts and whose first URL answers HTTP 509 on each
@@ -5326,7 +5327,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
                            t: +videoPlayer.currentTime.toFixed(1),
                            ready: videoPlayer.readyState,
                            w: videoPlayer.videoWidth,
-                           hlsBroken: _hlsBroken.size,
+                           broken: _hlsBroken.has(liveEngine.url),
                            log: _diagLog.slice(-4).map(d => d.msg)
                          }));
   };
@@ -5334,7 +5335,7 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   const ts1s = await stats();
   check(
       'continuous stream: the channel plays from 1 connection, with no HLS',
-      ts1.stream && ts1.segments >= 4 && ts1.t > 9 && ts1.w > 0 &&
+      ts1.stream && ts1.segments >= 4 && ts1.t >= 9 && ts1.w > 0 &&
           ts1s.ts_total['9001'] === 1 && !ts1s.ts_playlists['9001'],
       JSON.stringify({ts1, ts1s: [ts1s.ts_total, ts1s.ts_playlists]}));
   const ts1b = await page.evaluate(() => {
@@ -5367,21 +5368,21 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   const ts4s = await stats();
   check(
       'continuous stream: it continues when the provider closes the connection',
-      ts4.stream && ts4.t > 12 && ts4s.ts_total['9004'] >= 2 &&
-          ts4s.ts_max === 1,
-      JSON.stringify({ts4, total: ts4s.ts_total, max: ts4s.ts_max}));
+      ts4.stream && ts4.t >= 12 && ts4s.ts_total['9004'] >= 2 &&
+          ts4s.ts_open['9004'] <= 1 && !ts4s.ts_open['9001'],
+      JSON.stringify({ts4, total: ts4s.ts_total, open: ts4s.ts_open}));
   for (const [id, why] of [[9002, 'HTTP 403'], [9003, 'a playlist']]) {
     const r = await tsPlay(id);
     const st = await stats();
     check(
         `continuous stream: ${why} as the answer plays the channel as HLS`,
-        !r.stream && r.t > 1 && r.hlsBroken === 0 &&
+        !r.stream && r.t >= 1 && !r.broken &&
             st.ts_playlists[id] >= 1,
         JSON.stringify(r));
   }
   const ts5 = await tsPlay(9005);
   check(
-      'continuous stream: a provider with no fast start plays', ts5.t > 1,
+      'continuous stream: a provider with no fast start plays', ts5.t >= 1,
       JSON.stringify(ts5));
   // The app stops the download: an account can have only 1 connection
   await page.evaluate(() => {

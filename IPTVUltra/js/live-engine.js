@@ -999,7 +999,9 @@ function loadShakaSource(url) {
           tsUrl,
           (s, reason, refused) => {
             if (_tsStream === s) tsStreamFailed(url, reason, refused);
-          }) :
+          },
+          () => videoPlayer.paused ||
+              stallBufferedEnd() - videoPlayer.currentTime > 3) :
       null;
   const load =
       {url, uri: stream ? stream.playlistUrl : url, stream, n: ++_shakaLoads};
@@ -1116,7 +1118,10 @@ function onShakaError(url, err) {
   // The app changed the source during a load (LOAD_INTERRUPTED,
   // OPERATION_ABORTED)
   if (isShaka && err.category === E.Category.PLAYER) return;
-  if (_tsStream) {
+  // A codec that the TV cannot play as MSE is the same in the HLS segments:
+  // the native pipeline plays the channel
+  if (_tsStream &&
+      !(isShaka && err.code === E.Code.CONTENT_UNSUPPORTED_BY_BROWSER)) {
     tsStreamFailed(
         url,
         isShaka ? `Shaka Player ${err.category}/${shakaCodeName(err.code)}` :
@@ -1357,7 +1362,7 @@ function mp4SampleCount(b, trackId) {
  * @param {function()} show Shows the codec line when the rate is known.
  */
 function noteFpsSample(n, span, show) {
-  if (!(n > 0 && span > 1) || liveEngine.fps) return;
+  if (!(n > 0 && span > 0.9) || liveEngine.fps) return;
   const fs = liveEngine.fpsSamples;
   fs.push(n / span);
   if (span >= 6)
@@ -1731,6 +1736,12 @@ function liveBehindSecs() {
 function liveGoLive() {
   if (!liveEngineActive()) return;
   _clearSteps();  // a waiting step must not move the playhead back
+  if (_tsStream && _tsStream.full) {
+    // The download stopped in a long pause: load the channel again
+    videoPlayer.play().catch(() => {});
+    reloadStream(false, 'go to live');
+    return;
+  }
   try {
     if (liveEngine.shaka)
       liveEngine.shaka.goToLive();
@@ -2100,6 +2111,7 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       _shakaHiddenAt = Date.now();
       shakaHoldRequests();
+      if (_tsStream) _tsStream.hide();
       return;
     }
     const away = _shakaHiddenAt ? Date.now() - _shakaHiddenAt : 0;
@@ -2110,6 +2122,8 @@ document.addEventListener('visibilitychange', () => {
     // the live edge
     if (!catchup && shakaAwayTooLong(away))
       reloadStream(false, 'return from background');
+    else if (_tsStream)
+      _tsStream.show();
     return;
   }
   if (!document.hidden && liveEngine.resumeUrl && vodMode === 'live' &&

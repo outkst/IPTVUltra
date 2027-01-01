@@ -22,7 +22,9 @@ const TS_JUMP_BACK = TS_CLOCK;
 const TS_JUMP_AHEAD = 10 * TS_CLOCK;
 const TS_TAIL_WAIT = TS_CLOCK / 2;
 const TS_KEY_WAIT = 15 * TS_CLOCK;
-const TS_KEY_BYTES = 32 * 1024 * 1024;
+const TS_KEY_BYTES = 48 * 1024 * 1024;
+// A relay can have a short time without its descrambler
+const TS_SCRAMBLED_PACKETS = 1000;
 const TS_H264 = 0x1b;
 const TS_HEVC = 0x24;
 // MPEG-1, MPEG-2, MPEG-4, auxiliary H.264 and HEVC, JPEG 2000, VVC, AVS,
@@ -135,7 +137,8 @@ class TsCutter {
     this._frame = TS_CLOCK / 25;
     this._waitFrom = -1;  // the first frame after which no key frame came
     this._closedTime = 0;
-    this._bytes = 0;  // the bytes after the last cut
+    this._bytes = 0;      // the bytes after the last cut
+    this._scrambled = 0;  // the scrambled packets in sequence
     this._audioRaw = -1;
     this._audioTime = 0;  // the audio after the last video frame
     // The search for NAL units
@@ -301,18 +304,14 @@ class TsCutter {
     const pid = (b[at + 1] & 0x1f) << 8 | b[at + 2];
     // A packet with the error indicator, and a null packet
     if (b[at + 1] & 0x80 || pid === 0x1fff) return;
-    this._bytes += TS_PACKET;
-    if (this._bytes > TS_KEY_BYTES) {
-      this._fail('no-keyframe');
-      return;
-    }
     const end = at + TS_PACKET;
     const flags = b[at + 3];
     let from = at + 4;
     if (flags & 0x20) from += 1 + b[from];
     if (!(flags & 0x10) || from > end) from = end;  // no payload
     const starts = (b[at + 1] & 0x40) !== 0 && from < end;
-    const track = this._tracks.get(pid);
+    // The PMT of a new program can use the PID of an old stream
+    const track = pid === this._pmtPid ? null : this._tracks.get(pid);
     if (!track) {
       if (pid === 0)
         this._readPsi(this._pat, b, from, end, starts);
@@ -320,9 +319,17 @@ class TsCutter {
         this._readPsi(this._pmt, b, from, end, starts);
       return;
     }
-    if (flags & 0xc0 && track === this._clock && from < end) {
-      this._fail('scrambled');
+    this._bytes += TS_PACKET;
+    if (this._bytes > TS_KEY_BYTES) {
+      this._fail('no-keyframe');
       return;
+    }
+    if (track === this._clock && from < end) {
+      if (flags & 0xc0) {
+        if (++this._scrambled >= TS_SCRAMBLED_PACKETS) this._fail('scrambled');
+        return;
+      }
+      this._scrambled = 0;
     }
     if (starts) this._startUnit(track);
     const out = track.out;
@@ -916,5 +923,35 @@ class TsCutter {
       duration: segment.duration / TS_CLOCK,
       discontinuity: segment.discontinuity
     });
+  }
+}
+
+/**
+ * Finds the closed captions (CEA-608 and CEA-708) in the video of a segment.
+ * US channels put the caption data in each frame, also when nobody speaks.
+ * @param {!Uint8Array} data
+ * @param {!Set<string>} found Gets the INSTREAM-ID values of HLS, for example
+ *     'CC1' and 'SERVICE1'.
+ */
+function tsFindCaptions(data, found) {
+  // 'GA94', then type 3: cc_data of ATSC A/53
+  for (let i = data.indexOf(0x47); i >= 0; i = data.indexOf(0x47, i + 1)) {
+    if (data[i + 1] !== 0x41 || data[i + 2] !== 0x39 || data[i + 3] !== 0x34 ||
+        data[i + 4] !== 3)
+      continue;
+    const end = Math.min(data.length, i + 7 + 3 * (data[i + 5] & 0x1f));
+    for (let k = i + 7; k + 3 <= end; k += 3) {
+      // 5 marker bits. Other data: the next TS packet started.
+      if ((data[k] & 0xf8) !== 0xf8) break;
+      if (!(data[k] & 4)) continue;  // not valid
+      const type = data[k] & 3, code = data[k + 1] & 0x7f;
+      const control = code >= 0x10 && code < 0x20;
+      if (type === 0)
+        found.add(control && code & 8 ? 'CC2' : 'CC1');
+      else if (type === 1 && control)
+        found.add(code & 8 ? 'CC4' : 'CC3');
+      else if (type > 1)
+        found.add('SERVICE1');
+    }
   }
 }

@@ -468,7 +468,12 @@ test('a scrambled video', () => {
   s.video(0, 60, 50);
   s.pes(AUDIO, 60 * FRAME, [1], {scramble: 2});
   assert.strictEqual(cut(s.bytes()).error, '');
-  s.pes(VIDEO, 60 * FRAME, DELTA, {scramble: 2});
+  // A short time without the descrambler of the relay is not an error
+  for (let i = 0; i < 400; i++)
+    s.pes(VIDEO, (60 + i / 400) * FRAME, DELTA, {scramble: 2});
+  assert.strictEqual(cut(s.bytes()).error, '');
+  for (let i = 0; i < 700; i++)
+    s.pes(VIDEO, (61 + i / 700) * FRAME, DELTA, {scramble: 2});
   const {c, error, segs} = cut(s.bytes());
   assert.strictEqual(error, 'scrambled');
   assert.strictEqual(segs.length, 1);
@@ -514,12 +519,12 @@ test('a stream without a key frame', () => {
   const radio = new Stream().tables(AV);
   for (let i = 0; i < 380; i++) radio.pes(AUDIO, i * FRAME, [1]);
   assert.strictEqual(cut(radio.bytes()).error, 'no-keyframe');
-  // 32 MB in a short time
+  // 48 MB in a short time
   const big = new Stream().tables(AV);
   big.pes(VIDEO, 0, DELTA);
   const block = Buffer.concat(Array(5000).fill(big.packets[2]));
   const {c} = cut(big.bytes(), 4000, false);
-  for (let i = 0; i < 35; i++) c.push(block);
+  for (let i = 0; i < 53; i++) c.push(block);
   assert.strictEqual(c.error, '');
   c.push(block);
   assert.strictEqual(c.error, 'no-keyframe');
@@ -553,6 +558,32 @@ test('data that is not correct causes no exception', () => {
     }
     for (const seg of cut(bytes, 5000).segs) packets(seg.data);
   }
+});
+
+test('captions in the video', () => {
+  const find = (...cc) => {
+    const found = new Set();
+    const count = cc.length / 3;
+    tsFindCaptions(
+        new Uint8Array([
+          1, 2, 0x47, 0x41, 0x39, 0x34, 3, 0x40 | count, 0xff, ...cc, 0xff, 9
+        ]),
+        found);
+    return [...found].sort().join();
+  };
+  assert.strictEqual(find(0xfc, 0x80, 0x80), 'CC1');  // no words, but captions
+  assert.strictEqual(find(0xf8, 0x80, 0x80), '');     // not valid
+  assert.strictEqual(find(0xfd, 0x80, 0x80), '');     // field 2 without words
+  assert.strictEqual(find(0xfd, 0x15, 0x2c), 'CC3');
+  assert.strictEqual(
+      find(0xfc, 0x94, 0x2c, 0xff, 2, 0x21, 0xfe, 0, 0), 'CC1,SERVICE1');
+  assert.strictEqual(find(0x47, 0x80, 0x80), '');  // the next TS packet
+  const none = new Set();
+  for (const name of ['hls50', 'hls50noidr'])
+    tsFindCaptions(
+        new Uint8Array(fs.readFileSync(path.join(FIXTURES, name, 'seg0.ts'))),
+        none);
+  assert.strictEqual(none.size, 0);
 });
 
 runTests();

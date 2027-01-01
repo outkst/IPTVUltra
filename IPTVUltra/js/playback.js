@@ -75,7 +75,11 @@ function startStallWatchdog() {
           return;
         }
         _reloadAttempts++;
-        reloadStream(true, 'watchdog');
+        // A continuous stream that gives data but no picture can play as HLS
+        if (_tsStream)
+          tsStreamFailed(liveEngine.url, 'no progress', false);
+        else
+          reloadStream(true, 'watchdog');
       }
     } else {
       stallCount = 0;
