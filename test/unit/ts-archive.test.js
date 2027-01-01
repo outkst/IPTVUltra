@@ -441,4 +441,228 @@ test('the archive tells nothing about the live channels', async () => {
   assert.strictEqual(app.run(`tsProvider('http://p/x').played`), false);
 });
 
+test('a jump to the end of an archive that is too short', async () => {
+  // The programme has 1800 s, and the archive has 1774 s
+  const app = await setup();
+  const r = await app.catchup(1799);
+  await app.media(r, 1740, 1774);
+  r.close();
+  for (let i = 0; i < 5; i++) await app.flush();
+  await app.tick(1000);
+  await app.media(app.last(), 1740, 1774);
+  app.last().close();
+  for (let i = 0; i < 5; i++) await app.flush();
+  assert.strictEqual(stream(app, 'finished'), true);
+  assert.strictEqual(stream(app, 'base'), 1764);
+  assert.strictEqual(stream(app, 'end'), 1774);
+  assert.strictEqual(app.server.requests.length, 2);
+});
+
+test('answers with no data do not end the programme early', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 150);
+  app.video.pause();
+  let n = 0;
+  app.server.answer = (q) => {
+    if (n++ < 2) setImmediate(() => q.close());
+  };
+  r.close();
+  await app.tick(6000);
+  assert.strictEqual(stream(app, 'finished'), false);
+  await app.media(app.last(), 120, 180);
+  assert.strictEqual(stream(app, 'end'), 180);
+});
+
+test('a network error after the last media is the end', async () => {
+  const app = await setup();
+  const r = await app.catchup(1700);
+  await app.media(r, 1680, 1794);
+  r.ctl.error(new Error('wrong length'));
+  for (let i = 0; i < 5; i++) await app.flush();
+  assert.strictEqual(stream(app, 'finished'), true);
+  assert.strictEqual(app.server.requests.length, 1);
+});
+
+test('a step to just before the buffer stays in the buffer', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 60);
+  app.buffered(12, 60);
+  app.video.currentTime = 22;
+  app.run('catchupSeek(11.7)');
+  assert.strictEqual(app.video.currentTime, 12.05);
+});
+
+test('a new seek replaces a seek that waits', async () => {
+  const app = await setup();
+  const r = await app.catchup(130);
+  app.run('playerStep(1); playerStep(1)');
+  assert.strictEqual(app.run('catchupPos()'), 150);
+  await app.media(r, 120, 200);  // the load ends
+  app.buffered(0, 70);
+  assert.strictEqual(app.run('catchupPos()'), 150);
+  app.run('playerStep(1)');
+  await app.tick(1000);
+  assert.strictEqual(app.run('catchupPos()'), 160);
+  assert.strictEqual(app.server.requests.length, 2);
+});
+
+test('the correction of the guide changes during a catch-up', async () => {
+  const app = await setup();
+  await app.catchup(0);
+  app.run('epgUnshiftTime = (ms) => ms - 3600000; catchupSeek(600)');
+  await app.tick(1000);
+  assert.match(app.last().url, /18-10\/1\.ts$/);
+});
+
+test('the setting changes while a seek waits', async () => {
+  const app = await setup();
+  const r = await app.catchup(130);
+  await app.media(r, 120, 200);
+  app.run(`catchupSeek(900); settings.xtreamStream = 'hls'; reloadStream()`);
+  await app.flush();
+  assert.strictEqual(app.run('catchup.moveTo'), -1);
+  assert.strictEqual(app.run('catchup.seekTo'), 900);
+  const n = app.server.requests.length;
+  await app.tick(1000);
+  assert.strictEqual(app.server.requests.length, n);
+});
+
+test('the first segments stay until Shaka Player starts', async () => {
+  const app = await setup();
+  app.run('holdLoad = true');
+  const r = await app.catchup(0);
+  for (let t = 0; t < 20; t += 2)
+    r.send(json({start: t, duration: 2, bytes: 2e6}));
+  for (let i = 0; i < 30; i++) await app.flush();
+  app.run(`var s = new TsArchiveStream('http://p/a.ts',
+      () => ({url: 'http://p/a.ts', from: 0}), 1800, 0, () => {}, () => true);
+    for (let i = 0; i < 10; i++) s._add({data: new Uint8Array(2e6),
+      start: i * 2, duration: 2, discontinuity: false});`);
+  assert.ok(app.run('s.segment(7)'));
+  assert.ok(app.run('s.segment(0)'));
+  app.run('s.loaded()');
+  assert.strictEqual(app.run('s.segment(0)'), null);
+});
+
+test('1 decode error opens the archive again', async () => {
+  const app = await setup();
+  const r = await app.catchup(130);
+  await app.media(r, 120, 200);
+  app.video.currentTime = 40;
+  app.run('ShakaError.Code.VIDEO_ERROR = 3016');
+  const fail = async () => {
+    app.run(`_shakaPlayer.fire('error', new ShakaError(2, 3, 3016))`);
+    await app.flush();
+  };
+  await fail();
+  assert.strictEqual(app.run('catchupPos()'), 170);
+  assert.strictEqual(app.server.requests.length, 2);
+  await app.media(app.last(), 120, 200);
+  await fail();
+  assert.match(app.video.src, /1\.ts$/);
+});
+
+test(
+    'a start that is not at a full minute, on the native pipeline',
+    async () => {
+      const app = await setup();
+      const r = await app.catchup(100, 40);
+      r.send(json({error: 'codec'}));
+      await app.flush();
+      await app.tick(10);
+      app.video.readyState = 1;
+      app.video.dispatchEvent({type: 'loadedmetadata'});
+      assert.strictEqual(app.video.currentTime, 140);
+    });
+
+test('Shaka Player starts during a .ts catch-up with hls.js', async () => {
+  const app = await setup();
+  app.run(`settings.liveEngine = 'hls'`);
+  await app.catchup(600);
+  assert.match(app.video.src, /1\.ts$/);
+  app.video.readyState = 1;
+  app.video.dispatchEvent({type: 'loadedmetadata'});
+  app.run(`var lib = shaka; shaka = undefined; settings.liveEngine = 'shaka';
+      loadShakaScript = () => Promise.resolve(true); reloadStream();
+      shaka = lib`);
+  await app.flush();
+  await app.media(app.last(), 600, 640);
+  app.video.dispatchEvent({type: 'loadedmetadata'});
+  assert.strictEqual(app.video.currentTime, 0);
+  assert.strictEqual(app.run('catchupPos()'), 600);
+});
+
+test('a tuner with its first data after 9 s plays', async () => {
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.tick(9000);
+  assert.strictEqual(app.server.requests.length, 1);
+  await app.media(app.last(), 0, 10);
+  assert.strictEqual(app.run('liveEngineName()'), 'Shaka Player');
+});
+
+test('a .ts channel with far key frames goes to native 1 time', async () => {
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.media(app.last(), 0, 5, {tail: true});
+  await app.tick(10);
+  assert.strictEqual(app.video.src, 'http://tv/one.ts');
+  await app.tick(3600000);
+  app.run('reloadStream()');
+  await app.flush();
+  assert.strictEqual(app.server.requests.length, 1);
+  assert.strictEqual(app.run(`tsProvider('http://tv/one.ts').bad`), 0);
+});
+
+test('a .ts channel tries again after a temporary HTTP 404', async () => {
+  let n = 0;
+  const app = await setup({answer: () => n++ ? {} : {status: 404}});
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.tick(10);
+  assert.strictEqual(app.run('liveEngineName()'), 'native');
+  app.run('stopStallWatchdog()');
+  await app.tick(600000);
+  app.run('reloadStream()');
+  await app.flush();
+  await app.media(app.last(), 0, 10);
+  assert.strictEqual(app.run('liveEngineName()'), 'Shaka Player');
+});
+
+test('a .ts file with no length does not play again and again', async () => {
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.media(app.last(), 10, 210);
+  app.last().close();
+  await app.flush();
+  await app.tick(1100);
+  await app.media(app.last(), 10, 20);
+  await app.tick(10);
+  assert.strictEqual(app.video.src, 'http://tv/one.ts');
+  assert.strictEqual(app.server.requests.length, 2);
+});
+
+test('the native pipeline gets time after a closed stream', async () => {
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  app.last().send(json({error: 'codec'}));
+  await app.flush();
+  await app.tick(10);
+  const fail = () => {
+    app.video.error = {code: 4};
+    app.video.dispatchEvent({type: 'error'});
+  };
+  for (let i = 0; i < 7; i++) {
+    fail();
+    await app.tick(2600);
+  }
+  assert.ok(app.run('_reloadAttempts') < 2);
+});
+
 runTests();

@@ -300,7 +300,7 @@ videoPlayer.addEventListener('error', function() {
     if (!tryAlternateSource(msg)) showStreamError(msg);
     return;
   }
-  _reloadAttempts++;
+  if (Date.now() - _tsHandOverAt > TS_HAND_OVER_MS) _reloadAttempts++;
   statusArea.innerText =
       `⚠️ ${msg} — retrying (${_reloadAttempts}/${MAX_AUTO_RELOADS}) …`;
   const idx = currentChannelIndex;

@@ -273,12 +273,15 @@ function xtreamNoteEpgOffset(ep) {
  */
 function catchupUrl(ch, prog, start = prog.start, ext = catchupExt()) {
   const mins = Math.max(1, Math.ceil((prog.stop - start) / 60000));
+  // The archive is indexed by provider time. A catch-up keeps the correction
+  // of its start: the setting can change while it plays.
+  const shift = prog.shift === undefined ?
+      prog.start - epgUnshiftTime(prog.start) :
+      prog.shift;
   return `${_xt.base}/timeshift/${encodeURIComponent(_xt.user)}/${
       encodeURIComponent(_xt.pass)}/${mins}/${
       fmtTimeshiftStart(
-          epgUnshiftTime(start), _xt.tz,
-          prog.tsOff)}/${ch.streamId}.${
-      ext}`;  // archive is indexed by provider time
+          start - shift, _xt.tz, prog.tsOff)}/${ch.streamId}.${ext}`;
 }
 /**
  * Gives the .ts archive from the minute of a position in a program.
@@ -330,18 +333,27 @@ function catchupTsPlays(url) {
  */
 function catchupTsStream(url, onFail, canWait) {
   const c = catchup, ch = channels[c.chIdx], xt = _xt;
-  clearTimeout(c.timer);
+  catchupStopSeek(c);
   c.moveTo = c.seekTo || 0;
+  const prog = Object.assign({shift: c.shift}, c.prog);
   return new TsArchiveStream(
-      url, pos => _xt === xt ? catchupPart(ch, c.prog, pos) : {url, from: 0},
+      url, pos => _xt === xt ? catchupPart(ch, prog, pos) : {url, from: 0},
       c.dur, c.moveTo, onFail, canWait);
+}
+/**
+ * Removes a seek that waits.
+ * @param {!Object} c The catch-up.
+ */
+function catchupStopSeek(c) {
+  clearTimeout(c.timer);
+  c.waits = false;
+  c.moveTo = -1;
 }
 /**
  * Loads the catch-up at catchup.seekTo.
  * @param {!Object} c The catch-up.
  */
 function catchupLoad(c) {
-  clearTimeout(c.timer);
   umsNoteCurrentId();
   if (loadLiveSource(c.url)) {
     umsRelease(liveUms);
@@ -363,6 +375,8 @@ function catchupHlsFailed(url, hlsWorks = false) {
   const c = catchup;
   if (isHlsUrl(url)) {
     if (!hlsWorks) _catchupHlsFailed = true;
+    // The position of the .ts archive counts from the program start
+    if (hlsWorks) c.seekTo = Math.max(0, c.seekTo - catchupLead(c));
     c.url = url.replace(/\.m3u8$/, '.ts');
     diagLog(
         hlsWorks ?
@@ -371,18 +385,29 @@ function catchupHlsFailed(url, hlsWorks = false) {
     catchupLoad(c);
     return;
   }
-  c.moveTo = -1;
+  catchupStopSeek(c);
+  if (c.seekTo) c.seekTo += catchupLead(c);
   umsNoteCurrentId();
   setNativeSrc(c.url);
   liveUmsRefresh();
   catchupSeekOnLoad(c);
   videoPlayer.play().catch(() => {});
 }
+/**
+ * Gives the media before the program in an archive that starts at a full
+ * minute.
+ * @param {!Object} c The catch-up.
+ * @return {number} The time (s).
+ */
+function catchupLead(c) {
+  return c.prog.start % 60000 / 1000;
+}
 // Goes to the start position of a catch-up when its stream has metadata
 function catchupSeekOnLoad(c) {
   if (!c.seekTo) return;
   videoPlayer.addEventListener('loadedmetadata', () => {
-    if (catchup !== c) return;
+    // A .ts archive in Shaka Player starts at its position
+    if (catchup !== c || catchupStream()) return;
     try {
       videoPlayer.currentTime = c.seekTo;
     } catch (_) { /* not seekable: plays from the programme start */
@@ -420,6 +445,7 @@ function catchupPos() {
  */
 function catchupWait(c, s, pos) {
   clearTimeout(c.timer);
+  c.waits = false;
   if (catchup !== c || catchupStream() !== s) return;
   const end = Math.max(0, s.end - s.base - 1);
   if (pos < s.end - 1 || s.finished) {
@@ -446,18 +472,22 @@ function catchupSeek(pos) {
     videoPlayer.currentTime = pos;
     return;
   }
+  clearTimeout(c.timer);
   pos = Math.max(0, Math.min(c.dur - 1, pos));
   const t = pos - s.base, now = videoPlayer.currentTime || 0;
   if (c.moveTo < 0) {
     const b = videoPlayer.buffered;
-    let have = false;
-    for (let i = 0; i < b.length && !have; i++)
+    let have = false, from = 0;
+    for (let i = 0; i < b.length && !have; i++) {
       have = b.start(i) - 0.5 <= t && t < b.end(i) - 0.5;
+      // Shaka Player removes the full buffer for a position before its start
+      from = b.start(i) + 0.05;
+    }
     // The media that waits in the memory of the app
     const end = s.end - s.base - 1;
     if (have || (t > now && (t <= end || s.finished))) {
       videoPlayer.currentTime =
-          t > now ? Math.max(now, Math.min(t, end)) : Math.max(0, t);
+          t > now ? Math.max(now, Math.min(t, end)) : Math.max(from, t);
       return;
     }
     // A new connection starts at a full minute. It is of no use when the media
@@ -468,7 +498,7 @@ function catchupSeek(pos) {
     }
   }
   c.moveTo = pos;
-  clearTimeout(c.timer);
+  c.waits = true;
   c.timer = setTimeout(() => {
     if (catchup !== c || vodPlay.active || vodMode !== 'live') return;
     c.seekTo = pos;
@@ -621,20 +651,25 @@ function startCatchup(chIdx, prog, startAt) {
     bestIdx: sameCh ? (catchup ? catchup.bestIdx : _bestIdx) : -1,
     prog,
     url: catchupUrl(ch, prog),
+    shift: prog.start - epgUnshiftTime(prog.start),
     dur: (prog.stop - prog.start) / 1000,
     seekTo: startAt > 0 ? startAt : 0,
     moveTo: -1,  // the position of a seek that waits for its media, or -1
-    timer: 0
+    timer: 0,
+    waits: false  // true while the seek can still change
   };
   videoPlayer.pause();
   umsNoteCurrentId();
   if (loadLiveSource(catchup.url)) {
     umsRelease(liveUms);
     liveUms = null;
-  } else
+    // Shaka Player gets the position with its load
+    if (liveEngine.hls) catchupSeekOnLoad(catchup);
+  } else {
     liveUmsRefresh();
-  // Shaka Player gets the position with its load
-  if (!liveEngine.shaka) catchupSeekOnLoad(catchup);
+    catchupSeekOnLoad(catchup);
+  }
+
   videoPlayer.play().catch(() => {});
   startStallWatchdog();
   // The banner does not keep the codec line of the live channel (with its

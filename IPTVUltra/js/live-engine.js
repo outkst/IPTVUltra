@@ -8,16 +8,17 @@
 // through hls.js, which feeds the <video> via Media Source Extensions so the
 // app owns the buffer: `settings.liveBuffer` minutes behind the playhead are
 // kept for rewind, and the same amount is fetched ahead while paused so
-// playback resumes where it stopped. Raw MPEG-TS streams stay on the native
-// pipeline, which decodes everything but exposes no rewind buffer. Anything
-// hls.js cannot play (HEVC or AC-3 inside TS segments, a bad manifest) raises a
-// fatal hls.js error and the channel goes back to the native player for the
-// rest of the session (`_hlsBroken`). The webOS media service (liveUms) is not
-// used on the hls.js path; the codec line comes from the HLS level instead.
-// The setting "Live engine" (settings.liveEngine) selects hls.js or Shaka
-// Player for the MSE path. Shaka Player has its own MPEG-TS transmuxer, which
-// also reads E-AC-3 audio. Both engines share the state in `liveEngine`, the
-// relay workarounds, and the hand-over to the native pipeline.
+// playback resumes where it stopped. Raw MPEG-TS streams go through Shaka
+// Player too (live-stream.js), else they stay on the native pipeline, which
+// decodes everything but exposes no rewind buffer. Anything hls.js cannot play
+// (HEVC or AC-3 inside TS segments, a bad manifest) raises a fatal hls.js error
+// and the channel goes back to the native player for the rest of the session
+// (`_hlsBroken`). The webOS media service (liveUms) is not used on the hls.js
+// path; the codec line comes from the HLS level instead. The setting "Live
+// engine" (settings.liveEngine) selects hls.js or Shaka Player for the MSE
+// path. Shaka Player has its own MPEG-TS transmuxer, which also reads E-AC-3
+// audio. Both engines share the state in `liveEngine`, the relay workarounds,
+// and the hand-over to the native pipeline.
 const liveEngine = {
   hls: null,
   shaka: null,
@@ -658,6 +659,7 @@ function loadLiveSource(url, cause = '') {
       _shakaPlayer.getMediaElement() === videoPlayer;
   liveEngineDestroy(engine === 'shaka');
   if (!engine) {
+    if (catchup) catchupStopSeek(catchup);
     setNativeSrc(nativeLiveUrl(url));
     return false;
   }
@@ -847,6 +849,10 @@ function shakaConfig(secs, archive = false, stream = false) {
       inaccurateManifestTolerance: archive && !stream ? 2 : 0,
       retryParameters: Object.assign({}, SHAKA_RETRY, {maxAttempts: 4}),
       lowLatencyMode: false,
+      // After a decode error, Shaka Player gets the media at the playhead
+      // again. An archive does not have it in memory: the app opens the archive
+      // again.
+      allowMediaSourceRecoveries: !(archive && stream),
       segmentPrefetchLimit: 0
     },
     manifest: {
@@ -913,8 +919,8 @@ let _shakaLoads = 0;
 // during the start of a channel waited for the end of a segment that no
 // channel used. The app stops the requests of a load that it does not need:
 // they fail, and then the load fails.
-let _shakaLoading = null;          // the load that did not complete
-let _shakaStopping = null;         // the load that the app stops
+let _shakaLoading = null;   // the load that did not complete
+let _shakaStopping = null;  // the load that the app stops
 const _shakaRequests = new Set();  // functions that stop the requests
 /**
  * Puts the HTTP requests of Shaka Player through the app, so that the app can
@@ -934,7 +940,8 @@ function trackShakaRequests() {
     // The first request of the next load: the previous load ended
     if (_shakaStopping && _shakaLoad && uri === _shakaLoad.uri)
       _shakaStopping = null;
-    if (_shakaStopping) return shaka.util.AbortableOperation.failed(stopped());
+    if (_shakaStopping)
+      return shaka.util.AbortableOperation.failed(stopped());
     const op = send(uri, ...args);
     let stop = null;
     const promise = new Promise((resolve, reject) => {
@@ -1092,7 +1099,11 @@ function loadShakaSource(url) {
  * @param {!Object} player The Shaka Player.
  */
 function tsArchiveLoaded(player) {
-  if (catchup) catchup.moveTo = -1;
+  const s = catchupStream();
+  if (!s) return;
+  s.loaded();
+  // A seek during the load stays
+  if (!catchup.waits) catchup.moveTo = -1;
   try {
     player.getManifest().presentationTimeline.setClockOffset(86400 * 1000);
   } catch (_) { /* a seek goes only to the end of the clock */
@@ -1168,6 +1179,15 @@ function onShakaError(url, err) {
   // The app changed the source during a load (LOAD_INTERRUPTED,
   // OPERATION_ABORTED)
   if (isShaka && err.category === E.Category.PLAYER) return;
+  if (catchupStream() && isShaka && !document.hidden &&
+      [E.Code.VIDEO_ERROR, E.Code.HTTP_ERROR].includes(err.code) &&
+      Date.now() - (catchup.reopenAt || 0) > CATCHUP_REOPEN_MS) {
+    diagLog(`Catch-up: ${shakaCodeName(err.code)}, opens the archive again`);
+    catchup.reopenAt = Date.now();
+    catchupKeepPosition(url);
+    catchupLoad(catchup);
+    return;
+  }
   // A codec that the TV cannot play as MSE is the same in the HLS segments:
   // the native pipeline plays the channel
   if (_tsStream &&
@@ -1233,9 +1253,17 @@ function onShakaError(url, err) {
             HLS_RELAY_WAIT_MAX_MS / 1000} s.`);
   }
 }
+// The provider can count the closed stream for approximately 15 s. On an
+// account with 1 connection, it then refuses the native pipeline. Thus, the
+// automatic reloads in this time do not count.
+let _tsHandOverAt = 0;
+const TS_HAND_OVER_MS = 20 * 1000;
+// 1 media error in this time opens an archive again, a second one does not
+const CATCHUP_REOPEN_MS = 60 * 1000;
 // The reasons that are not about the media: a different program of the same
 // channel can play
-const TS_ANSWER_REASON = /^HTTP |^placeholder|answer|not-ts/;
+const TS_ANSWER_REASON =
+    /^HTTP |^placeholder|answer|not-ts|no picture|HTTP_ERROR/;
 /**
  * Plays a channel as HLS, because its continuous stream is not usable. A .ts
  * channel and a .ts archive have no HLS: the native pipeline plays them.
@@ -1270,10 +1298,16 @@ function tsStreamFailed(url, reason, refused) {
     if (refused && !TS_ANSWER_REASON.test(reason))
       _catchupTsBad.add(channels[catchup.chIdx].streamId);
   } else {
-    _tsRefused.set(url, refused ? Infinity : Date.now() + TS_REFUSED_MS);
-    if (!stream.played) tsProviderCount(url, 'failed');
+    // An answer of the server can change. An Xtream channel has HLS with the
+    // same functions, and a .ts channel does not.
+    const always = refused && !(stream.raw && TS_ANSWER_REASON.test(reason));
+    _tsRefused.set(url, always ? Infinity : Date.now() + TS_REFUSED_MS);
+    // Media that Shaka Player cannot play tells nothing about other channels
+    if (!stream.played && !(stream.raw && always))
+      tsProviderCount(url, 'failed');
   }
   if (tsOnly) {
+    if (stream.raw && stream.bytes) _tsHandOverAt = Date.now();
     liveEngineDestroy();
     liveHandToNative(url);
     return;
