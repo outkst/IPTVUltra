@@ -586,4 +586,31 @@ test('captions in the video', () => {
   assert.strictEqual(none.size, 0);
 });
 
+test('the PMT gives the languages and the subtitles', () => {
+  const lang = (code, type = 0) => [0x0a, 4, ...Buffer.from(code), type];
+  const read = (streams) => {
+    const c = new TsCutter({onSegment() {}, onError() {}});
+    const s = new Stream().tables(streams);
+    s.video(0, 20, 50);
+    c.push(new Uint8Array(s.bytes()));
+    return [[...c.languages].join(), c.subtitles];
+  };
+  const audio = (...infos) => [[VIDEO, 0x1b]].concat(
+      infos.map((info, i) => [AUDIO + 8 * i, 0x0f, info]));
+  assert.deepStrictEqual(read(AV), ['', false]);
+  assert.deepStrictEqual(
+      read(audio(lang('eng'), lang('SPA'))), ['eng,spa', false]);
+  assert.deepStrictEqual(read(audio(lang('eng'), lang('eng'))), ['eng', false]);
+  // The audio descriptions
+  assert.deepStrictEqual(
+      read(audio(lang('eng'), lang('nar'), lang('qad'), lang('fra', 3))),
+      ['eng', false]);
+  for (const tag of [0x56, 0x59])
+    assert.deepStrictEqual(
+        read([...AV, [0x140, 6, [tag, 5, 1, 2, 3, 4, 5]]]), ['', true]);
+  // A descriptor that is longer than the section
+  assert.deepStrictEqual(
+      read([[VIDEO, 0x1b], [AUDIO, 0x0f, [0x0a]]])[1], false);
+});
+
 runTests();

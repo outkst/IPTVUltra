@@ -475,9 +475,13 @@ class TsCutter {
     this.subtitles = false;
     for (const x of streams) {
       for (let i = x.from; i + 2 <= x.end; i += 2 + s[i + 1]) {
-        if (s[i] === 0x0a && x.kind === 'audio' && s[i + 1] >= 3)
-          this.languages.add(
-              String.fromCharCode(...s.subarray(i + 2, i + 5)).toLowerCase());
+        if (s[i] === 0x0a && x.kind === 'audio' && s[i + 1] >= 3) {
+          const lang =
+              String.fromCharCode(...s.subarray(i + 2, i + 5)).toLowerCase();
+          // An audio description is not a language
+          if (!(s[i + 1] > 3 && s[i + 5] === 3) && !/^(nar|qad)$/.test(lang))
+            this.languages.add(lang);
+        }
         if (s[i] === 0x56 || s[i] === 0x59) this.subtitles = true;
       }
     }

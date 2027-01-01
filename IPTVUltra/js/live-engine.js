@@ -994,6 +994,7 @@ function shakaPlayer() {
         p => (_shakaText = new shaka.text.NativeTextDisplayer(p)));
   } catch (_) { /* the default displayer stays */
   }
+  player.addEventListener('mediasourcerecovered', shakaRecovered);
   player.addEventListener('error', e => {
     // Not an error of a load that the app stops: the URL is the next one
     if (liveEngine.shaka === player && !_shakaStopping)
@@ -1165,6 +1166,25 @@ function shakaCodeName(code) {
 // media error) puts the channel in `_hlsBroken`, and the native pipeline takes
 // it. Shaka Player does its own media source recovery
 // (streaming.allowMediaSourceRecoveries) before a fatal error.
+const SHAKA_RECOVERS = 3;
+const SHAKA_RECOVERS_MS = 60 * 1000;
+let _shakaRecovers = [];  // the times of the last recoveries
+/**
+ * Counts the decode errors that Shaka Player corrects itself. Each one removes
+ * the buffer. A source with many of them goes to a different engine.
+ */
+function shakaRecovered() {
+  const now = Date.now();
+  _shakaRecovers =
+      _shakaRecovers.filter(t => now - t < SHAKA_RECOVERS_MS).concat(now);
+  diagLog('Shaka Player: a decode error, gets the media again');
+  if (_shakaRecovers.length < SHAKA_RECOVERS) return;
+  _shakaRecovers = [];
+  const E = shaka.util.Error;
+  onShakaError(
+      liveEngine.url,
+      new E(E.Severity.CRITICAL, E.Category.MEDIA, E.Code.VIDEO_ERROR, 3));
+}
 function onShakaError(url, err) {
   if (!err || liveEngine.url !== url || !liveEngine.shaka) return;
   const E = shaka.util.Error;
@@ -1239,7 +1259,7 @@ function onShakaError(url, err) {
   if (incompatible) {
     _hlsBroken.add(url);
     if (catchupStream() && channels[catchup.chIdx])
-      _catchupTsBad.add(channels[catchup.chIdx].streamId);
+      _catchupTsBad.add(catchupTsKey());
   }
   // The relay did not start in HLS_RELAY_WAIT_MAX_MS (seen on an event
   // channel after the end of the event, 2026-10-27). The native pipeline then
@@ -1299,11 +1319,13 @@ function tsStreamFailed(url, reason, refused) {
   }
   if (stream.archive) {
     if (refused && !TS_ANSWER_REASON.test(reason))
-      _catchupTsBad.add(channels[catchup.chIdx].streamId);
+      _catchupTsBad.add(catchupTsKey());
   } else {
     // An answer of the server can change. An Xtream channel has HLS with the
-    // same functions, and a .ts channel does not.
-    const always = refused && !(stream.raw && TS_ANSWER_REASON.test(reason));
+    // same functions, and a .ts channel does not. A text page can be the
+    // "too many connections" of a provider.
+    const always = refused && reason !== 'not-ts' &&
+        !(stream.raw && TS_ANSWER_REASON.test(reason));
     _tsRefused.set(url, always ? Infinity : Date.now() + TS_REFUSED_MS);
     // Media that Shaka Player cannot play tells nothing about other channels
     if (!stream.played && !(stream.raw && always))
@@ -1311,7 +1333,7 @@ function tsStreamFailed(url, reason, refused) {
   }
   if (tsOnly) {
     if (stream.answered || (!refused && /^HTTP (4|509)/.test(reason)))
-      _tsHandOverAt = Date.now();
+      _tsHandOverAt = stream.answered ? Date.now() : stream.startedAt;
     liveEngineDestroy();
     liveHandToNative(url);
     return;

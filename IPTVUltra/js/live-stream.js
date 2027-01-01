@@ -254,6 +254,9 @@ class TsLiveStream {
     this._failed = false;
     /** True after an answer of the server that was not an error. */
     this.answered = false;
+    /** True when the channel has DVB or teletext subtitles. */
+    this.subtitles = false;
+    this.startedAt = Date.now();
     // The clock time of the last media when no connection sends media, or 0
     this._lostAt = 0;
     this._total = 0;  // the media time at the end of the last segment (s)
@@ -294,9 +297,10 @@ class TsLiveStream {
         p.bad = 0;
         p.badUrl = '';
       }
-      // A tuner starts slowly. Before the first picture, _limitStart() has the
-      // time limit.
-      if (this.raw && !this._firstByteAt &&
+      // A tuner or an archive starts slowly. Before the first picture,
+      // _limitStart() has the time limit.
+      if ((this.raw || (this.archive && !this._started)) &&
+          !this._firstByteAt &&
           (!this._started || ++this._idle < TS_RAW_NO_DATA_MS / 1000))
         return;
       if (++this._idle >= TS_STALL_TICKS ||
@@ -435,8 +439,10 @@ class TsLiveStream {
         return;
       }
       const length = +r.headers.get('content-length') || 0;
-      if (this.raw && length > 0 && length < TS_FILE_BYTES) {
-        this._fail('a file, not a live stream', true);
+      // A text page is an error of the provider: the cutter finds it
+      if (this.raw && length > 0 && length < TS_FILE_BYTES &&
+          !/^text|json/i.test(r.headers.get('content-type') || '')) {
+        this._fail('the answer is a file, not a live stream', true);
         return;
       }
       const reader = r.body.getReader();
@@ -452,7 +458,7 @@ class TsLiveStream {
         if (!this._firstByteAt)
           this._firstByteAt = this._goodFrom = performance.now();
         cutter.push(value);
-        if (this._abort !== abort) return;
+        if (this._abort !== abort || this._hasMoreTracks()) return;
         if (this._tries && performance.now() - this._goodFrom > TS_GOOD_MS)
           this._tries = 0;
         this._answer();
@@ -541,13 +547,14 @@ class TsLiveStream {
   /**
    * Notes the media that is missing before a new segment.
    * @param {number} gap The seconds between the 2 segments, from their clock.
+   * @param {number} late The age of the segment when its clock is new (s).
    */
-  _noteGap(gap) {
+  _noteGap(gap, late) {
     if (!this._lostAt) return;
     const away = (Date.now() - this._lostAt) / 1000;
     this._lostAt = 0;
     // A new clock: the provider sends the last seconds again
-    const lag = gap > -1 && gap < away + 30 ? gap : away - TS_LAST_SECS;
+    const lag = gap > -1 && gap < away + 30 ? gap : away - late;
     if (lag > 1) this._gaps.push({at: this._total, lag});
   }
 
@@ -644,17 +651,26 @@ class TsLiveStream {
   }
 
   /**
+   * Gives a source to the native pipeline when Shaka Player cannot play all its
+   * tracks.
+   * @return {boolean} True when the stream stopped.
+   */
+  _hasMoreTracks() {
+    const c = this._cutter;
+    if (this._seq || !(this.raw || this.archive) || !c) return false;
+    this.subtitles = c.subtitles;
+    if (c.languages.size < 2 && !(c.subtitles && settings.subAuto))
+      return false;
+    this._fail('more tracks than Shaka Player can play', true);
+    return true;
+  }
+
+  /**
    * Adds a segment of the cutter.
    * @param {!Object} s
    */
   _add(s) {
-    const c = this._cutter;
-    if (!this._seq && (this.raw || this.archive) && c &&
-        (c.languages.size > 1 || (c.subtitles && settings.subAuto))) {
-      // The native pipeline gives all the tracks
-      this._fail('more tracks than Shaka Player can play', true);
-      return;
-    }
+    if (this._hasMoreTracks()) return;
     let discontinuity = s.discontinuity, gap = NaN;
     const now = performance.now(), age = now - this._firstByteAt;
     const fast = s.duration * 1000 >
@@ -672,13 +688,14 @@ class TsLiveStream {
       // A file with no length: a new connection starts at its first frame
       if (!this._seq) this._first = s;
       if (this._newConnection && this._seq && tsSameData(s, this._first)) {
-        this._fail('a file, not a live stream', true);
+        this._fail('the answer is a file, not a live stream', true);
         return;
       }
       this._newConnection = false;
     }
     if (Math.abs(gap) > 0.1) discontinuity = true;
-    this._noteGap(gap);
+    // The start of a connection can be media of the last seconds
+    this._noteGap(gap, fast ? TS_LAST_SECS : s.duration);
     this._total += s.duration;
     this._end = (s.start + s.duration) % TS_WRAP_SECS;
     if (!this._seq && !this.archive) tsProvider(this.url).played = true;
@@ -926,6 +943,7 @@ const TS_ARCHIVE_MAX_TRIES = 50;
 const TS_ARCHIVE_LAST_SECS = 10;
 // The clock of the media is correct when it agrees with the minute of the URL
 const TS_ARCHIVE_CLOCK_SECS = 15;
+const TS_ARCHIVE_SMALL_SECS = 15;  // the media of a connection that is small
 
 /** The archive of 1 programme, as a playlist that grows and then ends. */
 class TsArchiveStream extends TsLiveStream {
@@ -956,6 +974,8 @@ class TsArchiveStream extends TsLiveStream {
     this._before = [];     // the last segments before the target
     this._shorts = 0;      // the connections that did not come to the target
     this._loaded = false;  // true after the start of Shaka Player
+    this._endBefore = 0;   // `end` at the start of the connection
+    this._small = 0;       // the connections that gave only a little media
   }
 
   /** @return {boolean} True while the download waits. */
@@ -982,6 +1002,7 @@ class TsArchiveStream extends TsLiveStream {
 
   _address() {
     const a = this._at(this._seq ? this.end : this._target);
+    this._endBefore = this.end;
     this._from = this._next = a.from;
     this._joined = this._reopen = false;
     this._before = [];
@@ -1100,8 +1121,15 @@ class TsArchiveStream extends TsLiveStream {
       return true;
     }
     this._disconnect();
+    // An archive that grows gives only a little media to each connection
+    this._small = this.end - this._endBefore < TS_ARCHIVE_SMALL_SECS ?
+        this._small + 1 :
+        0;
     if (this._held)
       this._reopen = true;
+    else if (this._small > 1)
+      this._retryTimer = setTimeout(
+          () => this._connect(), this._canWait(2 * TS_WAIT_SECS) ? 5000 : 1000);
     else
       this._connect();
     return true;

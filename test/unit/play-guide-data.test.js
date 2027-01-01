@@ -617,4 +617,47 @@ test('the start page shows its message as text', () => {
   }
 });
 
+test('a playlist that you delete during its load stays deleted', async () => {
+  for (const xtream of [false, true]) {
+    for (const act of ['removePlaylist(0)', 'clearAllPlaylists()']) {
+      const answers = [];
+      const body = (u) => /get_live_categories/.test(u) ?
+          '[{"category_id":1,"category_name":"G"}]' :
+          /get_live_streams/.test(u) ?
+          '[{"name":"C1","stream_id":1,"category_id":1}]' :
+          /player_api/.test(u) ? '{"user_info":{"auth":1}}' :
+                                 '#EXTM3U\n#EXTINF:-1,C1\nhttp://h/SECRET/1.ts';
+      const app = loadApp({
+        fetch: (u) => new Promise(
+            (res) => answers.push(() => res(reply(body(String(u)))))),
+        globals: {Response}
+      });
+      const p = xtream ?
+          {type: 'xtream', url: 'http://h', username: 'u', password: 'SECRET'} :
+          {name: 'A', url: 'http://h/a.m3u?password=SECRET'};
+      app.run(`savedPlaylists = [${JSON.stringify(p)}, {name: 'B', url: 'b'}];
+        cacheDeleteKeys = () => {}; var put = [];
+        IDBKeyRange.lowerBound = (a) => a;
+        cachePut = async (s, k) => put.push(k);
+        savePlaylistsToStorage();
+        ${
+          xtream ? `loadXtreamPlaylist('http://h', 'u', 'SECRET', '')` :
+                   `loadM3UFromUrl(savedPlaylists[0].url)`}`);
+      await app.tick(100);
+      assert.strictEqual(app.run('isLoading'), true);
+      app.run(act);
+      for (let i = 0; i < 20; i++) {
+        while (answers.length) answers.shift()();
+        await app.flush();
+        await app.tick(200);
+      }
+      const what = `${xtream} ${act}`;
+      assert.doesNotMatch(
+          JSON.stringify(app.storage), /SECRET|http:\/\/h/, what);
+      assert.strictEqual(app.run('put.length + channels.length'), 0, what);
+      assert.strictEqual(app.run('isLoading'), false, what);
+    }
+  }
+});
+
 runTests();

@@ -302,7 +302,7 @@ videoPlayer.addEventListener('error', function() {
         currentChannelIndex);  // first failure: is it the account rather than
                                // the channel?
   if (_reloadAttempts >= MAX_AUTO_RELOADS) {
-    if (!tryAlternateSource(msg)) showStreamError(msg);
+    if (!catchupGivesUp() && !tryAlternateSource(msg)) showStreamError(msg);
     return;
   }
   if (Date.now() - _tsHandOverAt > TS_HAND_OVER_MS) _reloadAttempts++;

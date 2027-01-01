@@ -936,6 +936,123 @@ test('a program from the guide goes to live at its end', async () => {
   assert.strictEqual(app.run('catchup'), null);
 });
 
+test('the archive continues at the exact position', async () => {
+  // The program started 30 s after a minute, and it stopped 2 min ago
+  const app = await rewind({hls: true});
+  const progs = (list) => app.run(`epgData.set('a', ${JSON.stringify(list)})`);
+  const T = NOW - 3600000 + 30000;
+  progs([
+    {start: T, stop: NOW - 120000, title: 'Short'},
+    {start: NOW - 120000, stop: NOW + 3600000, title: 'Next'}
+  ]);
+  await app.to(10);
+  const load = () => app.run('loads[loads.length - 1]');
+  // The URL starts at the minute, and it has the last minute of the program
+  assert.match(load().url, /\/58\/2026-12-31:19-00\/1\.m3u8$/);
+  assert.strictEqual(load().start, 3000);
+  // The provider is late: its archive ended 40 s before the program
+  await app.end(440);
+  assert.strictEqual(prog(app)[0], 'Short');
+  assert.strictEqual(load().start, 3440);
+  // Now the last seconds come, and some seconds of the next program
+  await app.end(50);
+  assert.strictEqual(prog(app)[0], 'Next');
+  assert.ok(Math.abs(app.run('catchup.from') - 10) < 1);
+});
+
+test('a rewind to the last seconds of a program continues', async () => {
+  const app = await rewind({hls: true});
+  await app.to(60.1);  // the last 6 s
+  assert.strictEqual(prog(app)[0], 'Before');
+  await app.end(6);
+  assert.strictEqual(prog(app)[0], 'Match');
+});
+
+test('a time with no program stops at the next program', async () => {
+  const app = await rewind({hls: true});
+  app.run(`epgData.set('a', [{start: ${NOW} - 600000, stop: ${NOW} + 600000,
+      title: 'Next'}])`);
+  await app.to(20);
+  assert.deepStrictEqual(Array.from(prog(app), Math.round), [NaN, -600]);
+  await app.end(600);
+  assert.strictEqual(prog(app)[0], 'Next');
+});
+
+test('a rewind that gets no media goes to live', async () => {
+  for (const follow of [true, false]) {
+    const app = await rewind();
+    app.run('settings.liveBuffer = 0');
+    if (follow)
+      await app.to(40);
+    else
+      app.run(`startCatchup(0, epgData.get('a')[0]); stopStallWatchdog()`);
+    for (let i = 0; i < 12 && app.run('catchup'); i++) {
+      app.video.error = {code: 4};
+      app.video.dispatchEvent({type: 'error'});
+      await app.tick(21000);
+      app.run('stopStallWatchdog()');
+    }
+    assert.strictEqual(app.run('catchup === null'), follow);
+  }
+});
+
+test('a slow archive plays from its first connection', async () => {
+  const app = await setup();
+  await app.catchup(0);
+  await app.tick(11000);
+  assert.strictEqual(app.server.requests.length, 1);
+  await app.media(app.last(), 0, 10);
+  assert.strictEqual(stream(app, '_seq'), 5);
+});
+
+test('an archive that grows slowly gets few connections', async () => {
+  const app = await setup();
+  let end = 20;
+  app.server.answer = (r) => {
+    setImmediate(() => {
+      const from = 60 * /18-(\d\d)/.exec(r.url)[1];  // the minute
+      for (let t = from; t < end; t += 2) r.send(json({start: t, duration: 2}));
+      r.close();
+    });
+  };
+  await app.catchup(0);
+  for (let i = 0; i < 60; i++) {
+    for (let k = 0; k < 6; k++) await app.flush();
+    end += 2;
+    await app.tick(1000);
+    app.video.currentTime = Math.min(app.video.currentTime + 1, end - 12);
+    app.buffered(0, end - 2);
+  }
+  const n = app.server.requests.length;
+  assert.ok(n > 5 && n < 20, String(n));
+});
+
+test('2 providers can have the same stream ID', async () => {
+  const app = await setup();
+  await app.catchup(0);
+  app.run(`tsStreamFailed(catchup.url, 'more tracks', true)`);
+  assert.strictEqual(
+      app.run('catchup.native = false, catchupTsPlays(catchup.url)'), false);
+  app.run(`_xt = {..._xt, base: 'http://other'}`);
+  assert.strictEqual(app.run('catchupTsPlays(catchup.url)'), true);
+});
+
+test('the watchdog waits while a connection sends old media', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 20);
+  const attempts = async (overlaps) => {
+    app.run(`_reloadAttempts = 0; Object.defineProperty(_tsStream, 'overlaps',
+        {get: () => ${overlaps}, configurable: true});
+      _tsStream._tick && clearInterval(_tsStream._tick); startStallWatchdog()`);
+    app.video.paused = false;
+    await app.tick(60000);
+    return app.run('_reloadAttempts');
+  };
+  assert.strictEqual(await attempts(true), 0);
+  assert.ok(await attempts(false) > 0);
+});
+
 // ----- More tracks, and the hand-over -----
 test('a .ts source with 2 audio languages plays native', async () => {
   for (const [info, native] of [

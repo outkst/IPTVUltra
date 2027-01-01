@@ -71,7 +71,7 @@ function startStallWatchdog() {
           // Budget exhausted: try another source of the same channel, else stop
           // hammering it and tell the user
           stopStallWatchdog();
-          if (!tryAlternateSource('Stream not responding'))
+          if (!catchupGivesUp() && !tryAlternateSource('Stream not responding'))
             showStreamError('Stream not responding');
           return;
         }
@@ -674,6 +674,9 @@ function showConfirmDialog(title, message, onYes) {
     confirmDialog.classList.add('hidden');
     confirmYes.removeEventListener('click', yesHandler);
     confirmNo.removeEventListener('click', noHandler);
+    // The focus was on the dialog
+    if (!startPage.classList.contains('hidden'))
+      focusElement(currentFocusIndex);
   };
   confirmYes.addEventListener('click', yesHandler);
   confirmNo.addEventListener('click', noHandler);

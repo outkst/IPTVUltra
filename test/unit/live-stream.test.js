@@ -38,7 +38,9 @@ async function setup(answer) {
       ok: status < 400,
       status,
       url: a.url || url,
-      headers: {get: () => a.type || 'video/mp2t'},
+      headers: {
+        get: (k) => /length/.test(k) ? a.length || null : a.type || 'video/mp2t'
+      },
       body
     });
   };
@@ -756,6 +758,146 @@ test('automatic subtitles have a track for late captions', async () => {
   const r = await app.play(0);
   await app.send(r, STREAM);
   assert.match(app.run('_tsStream.mainPlaylist()'), /INSTREAM-ID="CC1"/);
+});
+
+/** A .ts channel of an M3U playlist, that plays. */
+async function playRaw(app) {
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  return app.server.requests[app.server.requests.length - 1];
+}
+
+test('a text page with a length does not stop a .ts channel', async () => {
+  const page = {type: 'text/html', length: '18'};
+  const app = await setup(() => page);
+  app.run(`tsProvider('http://tv/one.ts').played = true`);
+  const r = await playRaw(app);
+  await app.send(r, new TextEncoder().encode('<h1>Too many</h1>'.repeat(40)));
+  app.server.answer = null;  // the provider is free again
+  for (let i = 0; i < 10 && app.server.requests.length < 2; i++)
+    await app.tick(1000);
+  await app.send(app.server.requests[1], STREAM);
+  assert.match(lastLoad(app), /^iptvts/);
+  assert.strictEqual(app.run('_tsRefused.size'), 0);
+  // A short clip with a length: native, but not for always
+  const clip = await setup(() => ({length: '5000'}));
+  await playRaw(clip);
+  assert.ok(Number.isFinite(clip.run(`_tsRefused.get('http://tv/one.ts')`)));
+});
+
+test('a text page before the first picture is not for always', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, new TextEncoder().encode('<h1>Too many</h1>'.repeat(40)));
+  r.close();
+  await app.flush();
+  assert.strictEqual(lastLoad(app), HLS(1));
+  assert.ok(Number.isFinite(app.run(`_tsRefused.get('${HLS(1)}')`)));
+});
+
+test('a .ts channel that refuses always gets no more time', async () => {
+  const app = await setup(() => ({status: 403}));
+  const at = app.run('Date.now()');
+  await playRaw(app);
+  for (let i = 0; i < 20 && app.run('liveEngineName()') !== 'native'; i++)
+    await app.tick(1000);
+  assert.ok(app.run('Date.now()') - at > 3000);
+  assert.ok(app.run('_tsHandOverAt') - at < 100);
+});
+
+test('the native pipeline gets 20 s, and then the tries count', async () => {
+  const app = await setup();
+  const r = await playRaw(app);
+  await app.send(r, STREAM);
+  app.run(`tsStreamFailed(liveEngine.url, 'test', true)`);
+  const fail = () => {
+    app.run('stopStallWatchdog()');
+    app.video.error = {code: 4};
+    app.video.dispatchEvent({type: 'error'});
+  };
+  fail();
+  assert.strictEqual(app.run('_reloadAttempts'), 0);
+  await app.tick(21000);
+  app.run('_reloadAttempts = 0');
+  fail();
+  assert.strictEqual(app.run('_reloadAttempts'), 1);
+});
+
+test('only .ts sources go native for more tracks', async () => {
+  for (const [raw, subAuto, native] of [
+           [true, true, true], [true, false, false], [false, true, false]]) {
+    const app = await setup();
+    app.run(`settings.subAuto = ${subAuto};
+      var push = TsCutter.prototype.push;
+      TsCutter.prototype.push = function(b) {
+        push.call(this, b); this.subtitles = true; }`);
+    const r = raw ? await playRaw(app) : await app.play(0);
+    await app.send(r, STREAM.subarray(0, 188 * 20));  // no segment yet
+    assert.strictEqual(
+        app.run('liveEngineName()') === 'native', native, `${raw} ${subAuto}`);
+    if (!raw || subAuto) continue;
+    // The setting changes during the play, and then the other way
+    await app.send(r, STREAM);
+    const set = (v) =>
+        app.run(`settingsRows().find(x => x.id === 'subAuto').set(${v})`);
+    set(true);
+    await app.tick(500);
+    await app.send(
+        app.server.requests[app.server.requests.length - 1],
+        STREAM.subarray(0, 188 * 20));
+    assert.strictEqual(app.run('liveEngineName()'), 'native');
+    set(false);
+    assert.strictEqual(app.run('_tsRefused.size'), 0);
+  }
+});
+
+test('many decode errors change the engine', async () => {
+  const app = await setup();
+  app.run('ShakaError.Code.VIDEO_ERROR = 3016');
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  const recovered = async (ms) => {
+    app.run(`_shakaPlayer.fire('mediasourcerecovered')`);
+    await app.flush();
+    app.run(`_tsStream && (_tsStream._idle = 0)`);
+    app.video.pause();
+    await app.tick(ms);
+  };
+  await recovered(40000);
+  await recovered(40000);
+  await recovered(1000);
+  assert.match(lastLoad(app), /^iptvts/);  // 2 in 1 min
+  await recovered(1000);
+  app.video.play();  // a failure waits during a pause
+  app.video.dispatchEvent({type: 'play'});
+  await app.tick(1000);
+  await app.flush();
+  assert.strictEqual(lastLoad(app), HLS(1));
+});
+
+test('the clock is correct after hidden times and new clocks', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  app.run(`var add = (start, duration) => _tsStream._add(
+      {data: new Uint8Array(9), start, duration, discontinuity: false})`);
+  const first = app.run('_tsStream._total') - 1;
+  app.video.pause();
+  app.run('_tsStream.hide()');
+  await app.tick(100000);
+  assert.ok(Math.abs(app.run(`_tsStream.lag(${first})`) - 100) < 1);
+  app.run('_tsStream._hidden = false; _tsStream._firstByteAt = 1');
+  app.run('add(5000, 4)');  // in real time, with a new clock
+  const lag = app.run(`_tsStream.lag(${first})`);
+  assert.ok(lag > 88 && lag < 101, String(lag));
+  assert.strictEqual(app.run('_tsStream.lag(_tsStream._total)'), 0);
+  // The scrub bar uses the same clock
+  const total = app.run('_tsStream._total');
+  app.run(`_shakaPlayer.range = {start: 0, end: ${total}}`);
+  app.video.buffered = {length: 1, start: () => 0, end: () => total};
+  app.video.currentTime = total - 1;
+  const span = app.run('Date.now() - _liveScrubLimits().bufStart') / 1000;
+  assert.ok(Math.abs(span - total - lag) < 0.1, `${span} ${total} ${lag}`);
 });
 
 runTests();

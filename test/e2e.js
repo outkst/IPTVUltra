@@ -6928,6 +6928,77 @@ async function rawTsTests(page) {
           zapOsd.paused,
       JSON.stringify(zapOsd));
 
+  // A deleted playlist leaves nothing in the real storage and database
+  const del = await page.evaluate(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const keys = async () => {
+      const db = await cacheDb(), out = [];
+      for (const store of ['playlists', 'epg'])
+        out.push(...await new Promise(res => {
+          const q = db.transaction(store).objectStore(store).getAllKeys();
+          q.onsuccess = () => res(q.result);
+        }));
+      return out.concat(Object.entries(localStorage).map(e => e.join(' ')));
+    };
+    const having = async t => (await keys()).filter(k => k.includes(t));
+    const put = async name => {
+      const k = `m:http://${name}/get.php?username=u`;
+      savedPlaylists.push({name, url: k.slice(2), epgUrl: ''});
+      await cachePut('playlists', k, {channels: [], at: 1});
+      await cachePut('playlists', 'xmltv|' + k, {at: 1});
+      await cachePut('epg', k + '|cnn.us', {at: 1, progs: []});
+      playlistState[k] = {favs: ['u:1'], startGroup: 'all'};
+      vodFavs[k] = {movies: {}, series: {}};
+      for (const o of [vodProgress, vodSubSync, vodTech, _streamTech])
+        o[k + '|m:1'] = 1;
+    };
+    goToHomeScreen();
+    await put('gone');
+    await put('gone2');
+    savePlaylistState();
+    savePlaylistsToStorage();
+    saveJson('iptv_vod_favorites', vodFavs);
+    saveJson('iptv_vod_progress', vodProgress);
+    saveJson('iptv_vod_subsync', vodSubSync);
+    saveJson('iptv_vod_tech', vodTech);
+    saveJson(STREAM_TECH_KEY, _streamTech);
+    await sleep(300);
+    const press = async yes => {
+      const b = document.querySelectorAll('.delete-saved');
+      b[b.length - 2].click();
+      await sleep(100);
+      const asked = confirmMessage.textContent;
+      (yes ? confirmYes : confirmNo).click();
+      await sleep(300);
+      return asked;
+    };
+    const out = {before: (await having('//gone/')).length};
+    out.asked = await press(false);
+    out.focus = document.activeElement !== document.body &&
+        !confirmDialog.contains(document.activeElement);
+    out.cancelled = (await having('//gone/')).length;
+    await press(true);
+    out.gone = await having('//gone/');
+    out.other = (await having('//gone2/')).length;
+    clearAllBtn.click();
+    await sleep(100);
+    confirmYes.click();
+    await sleep(300);
+    out.left = (await keys()).filter(k => /http|\|/.test(k));
+    return out;
+  });
+  check(
+      'the delete button asks, and Cancel keeps the data and the focus',
+      /"gone"/.test(del.asked) && del.before > 8 &&
+          del.cancelled === del.before && del.focus,
+      JSON.stringify(del));
+  check(
+      'a deleted playlist leaves no data, and the other one stays',
+      del.gone.length === 0 && del.other === del.before, JSON.stringify(del));
+  check(
+      'Clear All leaves no data of a playlist', del.left.length === 0,
+      JSON.stringify(del.left.map(k => k.slice(0, 80))));
+
   check(
       'no uncaught page errors', errors.length === 0,
       errors.slice(0, 5).join(' | '));

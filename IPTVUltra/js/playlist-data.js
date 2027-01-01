@@ -793,9 +793,13 @@ function applyM3UChannels(parsed, url, epgUrl, fromCache) {
     if (epgUrl) epgM3uLoad(epgUrl);
   }, 1500);
 }
+// The key of the playlist that loads. A delete during the load changes it, and
+// then the load must not write or open the playlist.
+let _loadKey = '';
 async function loadM3UFromUrl(url, epgUrl = '') {
   if (isLoading) return;
   isLoading = true;
+  _loadKey = 'm:' + url;
   if (_m3uAbortController) _m3uAbortController.abort();
   _m3uAbortController = new AbortController();
   resetLazyEpg();
@@ -812,6 +816,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
   try {
     const key = 'm:' + url;
     const cached = await cacheGet('playlists', key);
+    if (_loadKey !== key) return;
     if (cached && Array.isArray(cached.channels) && cached.channels.length) {
       applyM3UChannels(cached.channels, url, epgUrl, true);
       _playlistCacheAt = cached.at || 0;
@@ -829,6 +834,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
         false, false, true, 20);
     const parsed = await parseM3UStreaming(content);
     content = null;  // free memory
+    if (_loadKey !== key) return;
     if (!parsed.length) throw new Error('No channels found');
     applyM3UChannels(parsed, url, epgUrl, false);
     _playlistCacheAt = Date.now();

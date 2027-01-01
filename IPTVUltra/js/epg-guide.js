@@ -272,7 +272,9 @@ function xtreamNoteEpgOffset(ep) {
  * @return {string}
  */
 function catchupUrl(ch, prog, start = prog.start, ext = catchupExt()) {
-  const mins = Math.max(1, Math.ceil((prog.stop - start) / 60000));
+  // The archive starts at the full minute before `start`
+  const mins =
+      Math.max(1, Math.ceil(prog.stop / 60000) - Math.floor(start / 60000));
   // The archive is indexed by provider time. A catch-up keeps the correction
   // of its start: the setting can change while it plays.
   const shift = prog.shift === undefined ?
@@ -309,8 +311,11 @@ function catchupPart(ch, prog, pos) {
 // TsArchiveStream (live-stream.js). If that is not possible, the native
 // pipeline plays it.
 let _catchupHlsFailed = false;
-// The stream IDs with a .ts archive that Shaka Player cannot play
+// The channels with a .ts archive that Shaka Player cannot play
 const _catchupTsBad = new Set();
+/** The key of the channel of the catch-up: 2 providers can have the same ID. */
+const catchupTsKey = () =>
+    `${_xt ? _xt.base : ''}|${channels[catchup.chIdx].streamId}`;
 function catchupExt() {
   return liveMseEngine() === 'shaka' && !_catchupHlsFailed ? 'm3u8' : 'ts';
 }
@@ -322,7 +327,7 @@ function catchupExt() {
 function catchupTsPlays(url) {
   return !!catchup && catchup.url === url && !isHlsUrl(url) && tsStreamsOn() &&
       !!_xt && !catchup.native && !!channels[catchup.chIdx] &&
-      !_catchupTsBad.has(channels[catchup.chIdx].streamId);
+      !_catchupTsBad.has(catchupTsKey());
 }
 /**
  * Makes the stream of the .ts archive, from the position of the catch-up.
@@ -668,6 +673,9 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
   }
   currentChannelIndex = chIdx;
   _reloadAttempts = 0;
+  // The archive starts at a full minute. After a rewind, the position must be
+  // exact each time that the archive continues.
+  const lead = follow ? prog.start % 60000 / 1000 : 0;
   catchup = {
     chIdx,
     // The live version to go back to: the version that played (with the
@@ -677,14 +685,15 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     bestIdx: sameCh ? (catchup ? catchup.bestIdx : _bestIdx) : -1,
     prog,
     follow,
+    opened: Date.now(),
     from: startAt > 0 ? startAt : 0,
     url: catchupUrl(ch, prog),
     shift: prog.start - epgUnshiftTime(prog.start),
     dur: (prog.stop - prog.start) / 1000,
-    seekTo: startAt > 0 ? startAt : 0,
+    seekTo: (startAt > 0 ? startAt : 0) + lead,
     moveTo: -1,  // the position of a seek that waits for its media, or -1
     timer: 0,
-    lead: 0,      // the media before the program that seekTo includes (s)
+    lead,         // the media before the program that seekTo includes (s)
     waits: false  // true while the seek can still change
   };
   videoPlayer.pause();
@@ -722,16 +731,24 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
 // has no more media, the live stream starts.
 const CATCHUP_FOLLOW_MS = 60 * 1000;
 const CATCHUP_MIN_SECS = 10;
+const CATCHUP_LATE_MS = 6 * 60 * 1000;
+const CATCHUP_MISSING_MS = 3 * 1000;
 /** Does the work for the end of a catch-up. */
 function catchupEnded() {
   const c = catchup, p = c.prog, ch = channels[c.chIdx];
   const s = catchupStream();
-  const pos = Math.min(c.dur, catchupPos() - (s ? 0 : catchupLead(c)));
+  // The archive has full minutes: the position can be after the program
+  const pos = catchupPos() - (s ? 0 : catchupLead(c));
   let at = p.start + pos * 1000;
-  // The last seconds of a program can be missing in the archive
-  if (!p.cut && at > p.stop - CATCHUP_FOLLOW_MS) at = p.stop;
+  const played = pos - c.from >= CATCHUP_MIN_SECS;
+  // The last seconds of a program can be missing in the archive. But an archive
+  // that was opened soon after the program gets them later.
+  const later = played && c.opened - p.stop < CATCHUP_LATE_MS &&
+      p.stop - at > CATCHUP_MISSING_MS;
+  if (!p.cut && !later && at > p.stop - CATCHUP_FOLLOW_MS)
+    at = Math.max(at, p.stop);
   const now = Date.now();
-  if (c.follow && ch && _xt && pos - c.from >= CATCHUP_MIN_SECS &&
+  if (c.follow && ch && _xt && (played || (!p.cut && at >= p.stop)) &&
       now - at > CATCHUP_FOLLOW_MS) {
     const next = archiveProgAt(ch, at, now);
     if (next) {
@@ -741,6 +758,16 @@ function catchupEnded() {
     }
   }
   catchupBackToLive();
+}
+/**
+ * Goes to live when a rewind got no media after all tries: the position can be
+ * too new for the archive.
+ * @return {boolean} False when no rewind plays.
+ */
+function catchupGivesUp() {
+  if (!catchup || !catchup.follow) return false;
+  catchupBackToLive();
+  return true;
 }
 // Loads the version that plays again (the return from Movies or Series). The
 // channel that you selected stays.
@@ -830,11 +857,13 @@ function archiveProgAt(ch, ms, now) {
     if (p.tsOff !== undefined) r.tsOff = p.tsOff;  // the clock of the listing
     return r;
   }
+  // No program at this time: to the next program, or until now
+  const next = progs.find(x => !x.fromName && x.start > ms && x.start < now);
   return {
     start: Math.floor(ms / 60000) * 60000,
-    stop: now,
+    stop: next ? next.start : now,
     title: 'Archive',
-    cut: true
+    cut: !next
   };
 }
 // Start the archive of the channel that plays, at `targetMs`. The result is
@@ -2770,6 +2799,7 @@ function epgMinuteTick() {
 async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
   if (isLoading) return;
   isLoading = true;
+  _loadKey = 'x:' + serverUrl.replace(/\/$/, '') + '|' + username;
   resetLazyEpg();
   xmltvSetSource(epgUrl);
   resetVodState(false);
@@ -2786,6 +2816,7 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
   try {
     const key = 'x:' + base + '|' + username;
     const cached = await cacheGet('playlists', key);
+    if (_loadKey !== key) return;
     if (cached && Array.isArray(cached.channels) && cached.channels.length) {
       applyXtreamChannels(
           cached.channels, base, username, password, true, cached.tz || '',
@@ -2814,6 +2845,7 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
     const parsed = await xtreamFetchChannels(
         base, username, password,
         (msg, pct) => updateStartStatus(msg, false, false, true, pct), state);
+    if (_loadKey !== key) return;
     applyXtreamChannels(parsed, base, username, password, false, tz);
     // A list with no categories is not complete: the next start loads it
     // again. After a failed category request, playlistRefreshTick also loads it

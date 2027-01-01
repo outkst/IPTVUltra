@@ -309,6 +309,60 @@ test('a playlist that is saved 2 times keeps its data', () => {
   assert.match(h.store.iptv_playlist_state, /get\.php/);
 });
 
+test('a key that is the start of a different key', () => {
+  const A = 'x:http://h|bob', B = 'x:http://h|bob|2', C = 'x:http://h|bob2';
+  const x = (username) =>
+      ({type: 'xtream', url: 'http://h', username, password: 'p'});
+  const h = bootWithData({
+    iptv_playlists: JSON.stringify([x('bob'), x('bob|2'), x('bob2')]),
+    iptv_vod_progress: JSON.stringify(Object.fromEntries(
+        [A, B, C].map((k) => [k + '|m:1', {pos: 1, dur: 2}])))
+  });
+  h.run('removePlaylist(0)');
+  assert.deepStrictEqual(
+      Object.keys(JSON.parse(h.store.iptv_vod_progress)),
+      [B + '|m:1', C + '|m:1']);
+  assert.doesNotMatch(h.run('deleted.join()'), /epg/);
+});
+
+test('the old favorites and the log go too', () => {
+  const h = bootWithData();
+  h.run(`diagLog('Favorite added: Secret'); removePlaylist(0)`);
+  assert.deepStrictEqual(having(h, 'Secret'), []);
+  assert.strictEqual(h.store.iptv_favorites, undefined);
+  // A playlist that was not opened since version 3.12 needs them
+  const old = bootWithData({iptv_playlist_state: '{}'});
+  old.run('removePlaylist(0)');
+  assert.strictEqual(old.store.iptv_favorites, '["old"]');
+});
+
+test('the best version with many measurements is the same', () => {
+  const h = boot();
+  let n = 7;
+  const R = (k) => (n = n * 16807 % 2147483647) % k;
+  for (let round = 0; round < 60; round++) {
+    const list = Array.from(
+        {length: 4 + R(8)},
+        (_, i) => ({
+          name: ['ESPN HD', 'ESPN FHD', 'ESPN', 'CNN 4K', 'CNN'][R(5)],
+          tvgId: ['espn', 'cnn', ''][R(3)],
+          url: 'http://x/' + R(5),  // rows can share a URL
+          group: ''
+        }));
+    h.run(`channels = ${JSON.stringify(list)}; _activePlaylistKey = 'k';
+      buildChannelIndexMap(); for (const k in _streamTech) delete _streamTech[k];
+      _measuredRows = null;
+      channels.forEach((c, i) => { if (i % 2)
+        _streamTech['k|' + favIdOf(c, i)] = {w: 1, h: [720, 1080, 2160][i % 3],
+          fps: 25, at: 1}; })`);
+    for (let i = 0; i < list.length; i++)
+      assert.strictEqual(
+          h.run(`_altIndex = null; _altSources.clear();
+            betterMeasuredVersion(${i})`),
+          h.run(`alternateSources(${i}); betterMeasuredVersion(${i})`));
+  }
+});
+
 test('a deleted Xtream playlist leaves no password in the storage', () => {
   const ref = (n) => ({url: `http://h/live/bob/SECRET/${n}.m3u8`, tvgId: ''});
   const tech = {w: 1, h: 1, fps: 1, at: 1};

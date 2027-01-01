@@ -77,11 +77,27 @@ function forgetPlaylists(removed, all = false) {
       localStorage.removeItem('last_m3u_url');
     if (all || keys.includes(localStorage.getItem(LAST_PLAYLIST_KEY)))
       localStorage.removeItem(LAST_PLAYLIST_KEY);
-    // The favorites from before version 3.12 are for all playlists
-    if (!savedPlaylists.length) localStorage.removeItem('iptv_favorites');
+    // The favorites from before version 3.12 are for all playlists. A playlist
+    // that the user did not open since then needs them.
+    if (savedPlaylists.every(
+            p => Array.isArray((playlistState[playlistKeyOf(p)] || {}).favs)))
+      localStorage.removeItem('iptv_favorites');
   } catch (_) { /* storage unavailable */
   }
   if (!keys.length && !all) return;
+  // The playlist can be open, or its load can continue
+  if (_activePlaylistKey && (all || keys.includes(_activePlaylistKey)))
+    goToHomeScreen();
+  if (all || keys.includes(_loadKey)) {
+    _loadKey = '';
+    if (_m3uAbortController) _m3uAbortController.abort();
+  }
+  // A key can be the start of a different key: the longest key owns the entry
+  const owned = (t) => {
+    const len = (list) => Math.max(
+        0, ...list.filter(k => t.startsWith(k + '|')).map(k => k.length));
+    return len(keys) > len([...inUse]);
+  };
   for (const k of keys) {
     delete playlistState[k];
     delete vodFavs[k];
@@ -93,14 +109,13 @@ function forgetPlaylists(removed, all = false) {
            [STREAM_TECH_KEY, _streamTech], ['iptv_vod_progress', vodProgress],
            ['iptv_vod_subsync', vodSubSync], ['iptv_vod_tech', vodTech]]) {
     for (const t in data)
-      if (all || keys.some(k => t.startsWith(k + '|'))) delete data[t];
+      if (all || owned(t)) delete data[t];
     saveJson(name, data);
   }
-  if (!savedPlaylists.length) {
-    // The log can have names of channels and servers
-    _diagLog.length = 0;
-    diagSave();
-  }
+  _measuredRows = null;
+  // The log can have names of channels and servers
+  _diagLog.length = 0;
+  diagSave();
   if (typeof IDBKeyRange === 'undefined') return;
   if (all) {
     for (const store of ['playlists', 'epg'])
@@ -108,8 +123,13 @@ function forgetPlaylists(removed, all = false) {
     return;
   }
   cacheDeleteKeys('playlists', keys.concat(keys.map(k => 'xmltv|' + k)));
+  // The guide data of a longer key in use stays. epgSweepCache removes the old
+  // programs of the other channels later.
+  const longer = (k) => [...inUse].some(u => u.startsWith(k + '|'));
   cacheDeleteKeys(
-      'epg', keys.map(k => IDBKeyRange.bound(k + '|', k + '|\uffff')));
+      'epg',
+      keys.filter(k => !longer(k))
+          .map(k => IDBKeyRange.bound(k + '|', k + '|\uffff')));
 }
 /**
  * Asks before the app deletes a playlist, because all its data goes too.

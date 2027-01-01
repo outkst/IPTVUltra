@@ -127,6 +127,7 @@ function clearChannelListCaches() {
   _chanByStreamId = new Map();
   _altSources.clear();
   _altIndex = null;
+  _measuredRows = null;
 }
 function buildChannelIndexMap() {
   const oldIndex = channelIndexMap;
@@ -202,6 +203,7 @@ function savedChannelsFollowUrls(oldIndex) {
   if (!techMoved) return;
   for (const k in _streamTech) delete _streamTech[k];
   for (const [k, v] of tech) _streamTech[k] = v;
+  _measuredRows = null;
   saveJson(STREAM_TECH_KEY, _streamTech);
 }
 /**
@@ -819,6 +821,7 @@ function channelNameKey(name) {
 }
 const _altSources = new Map();  // channel index → [indices] (built on first
                                 // need, reset with the channel list)
+let _measuredRows = null;       // the channels with a measured version, or null
 let _altIndex = null;  // { byId, byName }: lower-case tvg-id / normalised name
                        // → [indices] (only keys of 2 or more channels),
                        // built once per list
@@ -1015,6 +1018,7 @@ function noteCurrentStreamTech() {
       Date.now() - old.at < 86400000)
     return;
   delete _streamTech[k];
+  if (!old) _measuredRows = null;
   _streamTech[k] = {w, h, fps: fps > 0 ? fps : 0, at: Date.now()};
   const ks = Object.keys(_streamTech);
   if (ks.length > STREAM_TECH_MAX) delete _streamTech[ks[0]];
@@ -1054,22 +1058,26 @@ function measuredAlternates(idx) {
   const pre = _activePlaylistKey + '|';
   const id = altIsEvent(ch) ? '' : (ch.tvgId || '').toLowerCase();
   const nm = altNameKey(ch);
-  const out = [], urls = new Set();
-  for (const k in _streamTech) {
-    const i = k.startsWith(pre) ? chanIndexByFavId(k.slice(pre.length)) : -1;
-    if (i >= 0) urls.add(channels[i].url);
+  if (!_measuredRows) {
+    const urls = new Set();
+    for (const k in _streamTech) {
+      const i = k.startsWith(pre) ? chanIndexByFavId(k.slice(pre.length)) : -1;
+      if (i >= 0) urls.add(channels[i].url);
+    }
+    _measuredRows = [];
+    // 2 rows with different names can have the same URL
+    for (let i = 0; urls.size && i < channels.length; i++) {
+      const c = channels[i];
+      if (!urls.has(c.url)) continue;
+      const cid = altIsEvent(c) ? '' : (c.tvgId || '').toLowerCase();
+      _measuredRows.push({i, url: c.url, id: cid, nm: altNameKey(c)});
+    }
   }
-  urls.delete(ch.url);
-  if (!urls.size) return out;
-  // 2 rows with different names can have the same URL
-  for (let i = 0; i < channels.length; i++) {
-    const c = channels[i];
-    if (i === idx || !urls.has(c.url)) continue;
-    if ((id && !altIsEvent(c) && (c.tvgId || '').toLowerCase() === id) ||
-        (nm && altNameKey(c) === nm))
-      out.push(i);
-  }
-  return out;
+  return _measuredRows
+      .filter(
+          c => c.i !== idx && c.url !== ch.url &&
+              ((id && c.id === id) || (nm && c.nm === nm)))
+      .map(c => c.i);
 }
 // The rule of bestVersionOf, also when the setting is Off (the Best mark of
 // the Versions menu)

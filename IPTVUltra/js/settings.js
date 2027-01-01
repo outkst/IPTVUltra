@@ -413,7 +413,13 @@ function settingsRows() {
       set: v => {
         settings.subAuto = v;
         saveSettings();
-        reapplySubtitlePrefs();
+        // A .ts source with DVB subtitles plays on the native pipeline only
+        // when the setting is on
+        tsForgetFailures();
+        if (v && !vodPlay.active && _tsStream && _tsStream.subtitles)
+          reloadStream(false, 'Settings');
+        else
+          reapplySubtitlePrefs();
       }
     },
     {
