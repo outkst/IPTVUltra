@@ -270,8 +270,8 @@ def series_info(sid):
 #   9001  a fast burst of the last 6 to 8 s, then real time
 #   9002  the .ts URL answers HTTP 403
 #   9003  the .ts URL answers HTTP 200 with a playlist text
-#   9004  the connection ends after 4 s of media. The next connection continues
-#         at the next frame.
+#   9004  the server closes each connection after 4 s. The next connection
+#         sends the last seconds again, as all providers do.
 #   9005  no burst: real time from the start
 # The other IDs have no stream: HTTP 404.
 TS_CHANNELS = ('9001', '9002', '9003', '9004', '9005')
@@ -418,7 +418,6 @@ class TsLoop:
 
 _ts_loop = None
 _ts_conns = {}  # the socket of each open stream -> its stream ID
-_ts_9004 = {'at': 0}  # where 9004 continues: {frame, cc, at}
 
 
 def ts_loop():
@@ -538,24 +537,15 @@ class H(http.server.SimpleHTTPRequestHandler):
             # The stream is never more than `ahead` frames after the clock. For
             # 9005, the first frame goes now and not with the burst.
             ahead = live - f if sid == '9005' else 0
-            end = None
+            end = time.time() + TS_CUT_S if sid == '9004' else None
             cc = {}
-            if sid == '9004':
-                # After 30 s with no connection, the channel starts again
-                if time.time() - _ts_9004['at'] < 30:
-                    f, cc = _ts_9004['frame'], _ts_9004['cc']
-                end = f + TS_CUT_S * FPS
-            while end is None or f < end:
+            while end is None or time.time() < end:
                 to = ts_live_frame() - ahead + 1
-                if end is not None:
-                    to = min(to, end)
                 # Parts of 0.5 s or less: the client can stop the burst
                 to = min(to, f + FPS // 2)
                 if to > f:
                     self.wfile.write(loop.frames(f, to, cc))
                     f = to
-                    if sid == '9004':
-                        _ts_9004.update(frame=f, cc=cc, at=time.time())
                 if f > ts_live_frame() - ahead:
                     time.sleep(0.04)
         except OSError:

@@ -22,6 +22,7 @@ const TS_START_MS = 15 * 1000;  // no segment after this time: play as HLS
 const TS_NO_DATA_MS = 5 * 1000;
 const TS_LONG_GOP_SECS = 4;
 const TS_STALL_TICKS = 8;       // seconds without data, then a new connection
+const TS_STALL_DRY_TICKS = 4;   // the same, when the buffer is almost empty
 // The waits before each new connection of a stream that stopped. Data for
 // TS_GOOD_MS restores the full number of connections.
 const TS_RETRY_MS = [0, 1000, 2000, 4000, 8000];
@@ -32,7 +33,7 @@ const TS_GOOD_MS = 30 * 1000;
 const TS_MAX_LOSSES = 8;
 const TS_MAX_DRY = 2;
 const TS_DRY_MS = 5 * 60 * 1000;
-const TS_DRY_SECS = 0.3;  // the picture stops when the buffer is shorter
+const TS_DRY_SECS = 0.6;  // Shaka Player stops the picture at 0.5 s
 const TS_WAIT_SECS = 3;   // a buffer for a new connection
 // The memory for segments that Shaka Player did not get (a long pause). At
 // this limit, the download stops. It starts again when most of them played.
@@ -199,7 +200,10 @@ class TsLiveStream {
     }, TS_NO_DATA_MS);
     this._tick = setInterval(() => {
       if (!this._abort) return;
-      if (++this._idle >= TS_STALL_TICKS) this._lost('no data');
+      if (++this._idle >= TS_STALL_TICKS ||
+          (this._seq && this._idle >= TS_STALL_DRY_TICKS &&
+           !this._canWait(TS_WAIT_SECS)))
+        this._lost('no data');
     }, 1000);
     this._connect();
   }
@@ -334,28 +338,34 @@ class TsLiveStream {
   _lost(reason, refused = false) {
     this._disconnect();
     if (this._seq && this._stopsAgain()) {
-      tsProvider(this.url).bad++;
-      this._fail(`${reason}, again and again`, false);
+      this._failAgain(reason);
       return;
     }
-    // Before the first picture, HLS is faster than many new tries
-    const limit = this._seq ? TS_RETRY_MS.length : 2;
-    if (this._tries >= limit) {
-      if (!this._seq || !this._canWait(TS_WAIT_SECS)) {
-        // The provider counts the connection of the previous channel longer
-        // than the app can wait
-        if (!this._seq && refused && tsProvider(this.url).played)
-          tsProvider(this.url).bad++;
-        this._fail(reason, false);
-        return;
-      }
-      this._tries = limit - 1;  // the longest wait, again and again
+    // Before the first picture, and when the buffer is almost empty, HLS is
+    // faster than many new tries
+    if (this._tries >= 2 && !(this._seq && this._canWait(TS_WAIT_SECS))) {
+      // The provider counts the connection of the previous channel longer than
+      // the app can wait
+      if (!this._seq && refused && tsProvider(this.url).played)
+        tsProvider(this.url).bad++;
+      this._fail(reason, false);
+      return;
     }
-    // The first try without a wait is only for a stream that played
-    const wait = TS_RETRY_MS[this._seq ? this._tries : 1];
-    this._tries += this._seq ? 1 : 2;
+    // The first try without a wait is only for a stream that played. Then the
+    // longest wait comes again and again, but not longer than the buffer.
+    const n = Math.min(this._tries, TS_RETRY_MS.length - 1);
+    let wait = TS_RETRY_MS[this._seq ? n : 1];
+    if (this._seq && !this._canWait(wait / 1000 + TS_WAIT_SECS))
+      wait = Math.min(wait, 1000);
+    this._tries = this._seq ? n + 1 : 2;
     diagLog(`Continuous stream: ${reason}, connects again`);
     this._retryTimer = setTimeout(() => this._connect(), wait);
+  }
+
+  /** @param {string} reason The reason of the last loss. */
+  _failAgain(reason) {
+    tsProvider(this.url).bad++;
+    this._fail(`${reason}, again and again`, false);
   }
 
   /**
@@ -431,7 +441,13 @@ class TsLiveStream {
     // that the stream is good. The next wait is 1 s, not 0.
     this._tries = Math.min(this._tries, 1);
     this._same = 0;
-    if (this._seq && this._seq === this._lossSeq) this._noteDry();
+    if (this._seq && this._seq === this._lossSeq) {
+      this._noteDry();
+      if (this._dry.length >= TS_MAX_DRY) {
+        this._failAgain('the picture stopped');
+        return;
+      }
+    }
     if (this._seq < TS_CAPTION_SEGMENTS) {
       let found = _tsCaptions.get(this.url);
       if (!found) _tsCaptions.set(this.url, found = new Set());

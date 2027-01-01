@@ -111,7 +111,7 @@ live playlist is `/live/user/pass/<ID>.m3u8`.
 | 9001 | Sends the last 6 to 8 s immediately, then continues in real time    |
 | 9002 | Answers HTTP 403                                                    |
 | 9003 | Answers HTTP 200 with the text of a playlist (`#EXTM3U`)            |
-| 9004 | Stops after 4 s of media. The next request continues at that frame  |
+| 9004 | Closes after 4 s. The next request gets the last seconds again       |
 | 9005 | Sends no data in advance: real time from the start                  |
 
 All other IDs answer HTTP 404. These channels are not in the channel list of

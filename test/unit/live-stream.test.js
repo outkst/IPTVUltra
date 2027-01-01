@@ -260,6 +260,7 @@ test('only a stop of the picture counts as a bad connection', async () => {
       if (!/^iptvts/.test(lastLoad(app))) break;
       app.run(`wait = ${gap}; _tsStream._add({data: new Uint8Array(188),
           start: _tsStream._end, duration: 1, discontinuity: false})`);
+      await app.flush();
       r = app.server.requests[app.server.requests.length - 1];
     }
     return lastLoad(app);
@@ -306,17 +307,25 @@ test('a stream without data gets a new connection', async () => {
   const app = await setup();
   const a = await app.play(0);
   await app.send(a, STREAM);
+  app.run('_tsStream._canWait = () => true');
   await app.tick(7500);
   assert.strictEqual(app.server.requests.length, 1);
   await app.tick(1000);
   assert.strictEqual(a.aborted, true);
   assert.strictEqual(app.server.requests.length, 2);
+  // Earlier when the buffer is almost empty
+  app.run('_tsStream._canWait = () => false');
+  await app.tick(2500);
+  assert.strictEqual(app.server.requests[1].aborted, false);
+  await app.tick(1500);
+  assert.strictEqual(app.server.requests[1].aborted, true);
 });
 
 test('a stream that sends the same clip again goes to HLS', async () => {
   const app = await setup();
   const a = await app.play(0);
   await app.send(a, STREAM);
+  app.run('_tsStream._canWait = () => true');
   a.close();
   await app.flush();
   await app.tick(10);
@@ -343,7 +352,8 @@ test('a relay that starts again with a new clock continues', async () => {
   const app = await setup();
   const a = await app.play(0);
   await app.send(a, STREAM);
-  app.run(`_tsStream._end += 60; _tsStream._lost('test')`);
+  app.run(`_tsStream._canWait = () => true;
+      _tsStream._end += 60; _tsStream._lost('test')`);
   await app.tick(10);
   const n = app.run('_tsStream._seq');
   await app.send(app.server.requests[1], STREAM.subarray(0, 188 * 20));
