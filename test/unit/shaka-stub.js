@@ -12,7 +12,8 @@ class ShakaError extends Error {
 ShakaError.Severity = {RECOVERABLE: 1, CRITICAL: 2};
 ShakaError.Category = {NETWORK: 1, MEDIA: 3, MANIFEST: 4, PLAYER: 7};
 ShakaError.Code = {BAD_HTTP_STATUS: 1001, HTTP_ERROR: 1002, TIMEOUT: 1003,
-  QUOTA_EXCEEDED_ERROR: 3017, HLS_PLAYLIST_HEADER_MISSING: 4015};
+  QUOTA_EXCEEDED_ERROR: 3017, HLS_PLAYLIST_HEADER_MISSING: 4015,
+  CONTENT_UNSUPPORTED_BY_BROWSER: 4032};
 class Net {
   registerRequestFilter() {}
   registerResponseFilter(f) { this.onResponse = f; }
@@ -38,7 +39,8 @@ const send = (uri) => {
   requests.push(r);
   return new Operation(new Promise(() => {}), () => r.aborted = true);
 };
-var loads = [], configs = [], texts = [], audios = [], stats = {}, holdLoad = false;
+var loads = [], configs = [], texts = [], audios = [], stats = {}, holdLoad = false,
+    clocks = [];
 var shaka = {
   polyfill: {installAll() {}},
   util: {Error: ShakaError, AbortableOperation: Operation, StringUtils:
@@ -85,7 +87,10 @@ var shaka = {
     getVariantTracks() { return []; }
     selectTextTrack(t) { texts.forEach(x => x.active = x === t); }
     selectAudioTrack(t) { audios.forEach(x => x.active = x === t); }
-    seekRange() { return {start: 0, end: 0}; }
+    seekRange() { return this.range || {start: 0, end: 0}; }
+    getManifest() {
+      return {presentationTimeline: {setClockOffset: (ms) => clocks.push(ms)}};
+    }
   }
 };`;
 

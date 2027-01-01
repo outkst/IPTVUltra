@@ -55,40 +55,77 @@ function addPlaylist(url, name, epgUrl) {
   focusElement(0);
 }
 /**
- * Removes the data that the app can get again for playlists that you deleted:
- * the last M3U URL and the last playlist (their text can have a password), the
- * recent, last, and previous channels and the measured quality (their URLs can
- * have a password), the channel list, and the guide data. The favorites and the
- * settings of the playlists stay.
+ * Removes all the data of playlists that you deleted: the favorites, the
+ * settings, the saved searches, the channels that you watched, the measured
+ * quality, the movies and the series (favorites, progress, and subtitle sync),
+ * the channel list, and the guide data. The URLs in this data can have a
+ * password. The data of the other playlists stays.
  * @param {!Array<!Object>} removed The deleted playlists.
+ * @param {boolean=} all True for Clear All: also the data of a playlist that
+ *     you opened but did not save.
  */
-function forgetPlaylists(removed) {
+function forgetPlaylists(removed, all = false) {
   const inUse = new Set(savedPlaylists.map(playlistKeyOf));
-  const keys = removed.map(playlistKeyOf).filter(k => !inUse.has(k));
+  let keys = removed.map(playlistKeyOf);
+  if (all)
+    keys = [...new Set(
+        keys.concat(Object.keys(playlistState), Object.keys(vodFavs)))];
+  keys = keys.filter(k => !inUse.has(k));
   try {
     const lastUrl = localStorage.getItem('last_m3u_url');
     if (lastUrl && (!savedPlaylists.length || keys.includes('m:' + lastUrl)))
       localStorage.removeItem('last_m3u_url');
-    if (keys.includes(localStorage.getItem(LAST_PLAYLIST_KEY)))
+    if (all || keys.includes(localStorage.getItem(LAST_PLAYLIST_KEY)))
       localStorage.removeItem(LAST_PLAYLIST_KEY);
+    // The favorites from before version 3.12 are for all playlists
+    if (!savedPlaylists.length) localStorage.removeItem('iptv_favorites');
   } catch (_) { /* storage unavailable */
   }
-  if (!keys.length) return;
+  if (!keys.length && !all) return;
   for (const k of keys) {
-    const ps = playlistState[k];
-    if (!ps) continue;
-    delete ps.recent;
-    delete ps.lastChannel;
-    delete ps.prevChannel;
+    delete playlistState[k];
+    delete vodFavs[k];
   }
   savePlaylistState();
-  for (const t in _streamTech)
-    if (keys.some(k => t.startsWith(k + '|'))) delete _streamTech[t];
-  saveJson(STREAM_TECH_KEY, _streamTech);
+  saveJson('iptv_vod_favorites', vodFavs);
+  // The keys of these objects start with the key of the playlist
+  for (const [name, data] of [
+           [STREAM_TECH_KEY, _streamTech], ['iptv_vod_progress', vodProgress],
+           ['iptv_vod_subsync', vodSubSync], ['iptv_vod_tech', vodTech]]) {
+    for (const t in data)
+      if (all || keys.some(k => t.startsWith(k + '|'))) delete data[t];
+    saveJson(name, data);
+  }
+  if (!savedPlaylists.length) {
+    // The log can have names of channels and servers
+    _diagLog.length = 0;
+    diagSave();
+  }
   if (typeof IDBKeyRange === 'undefined') return;
+  if (all) {
+    for (const store of ['playlists', 'epg'])
+      cacheDeleteKeys(store, [IDBKeyRange.lowerBound('')]);
+    return;
+  }
   cacheDeleteKeys('playlists', keys.concat(keys.map(k => 'xmltv|' + k)));
   cacheDeleteKeys(
       'epg', keys.map(k => IDBKeyRange.bound(k + '|', k + '|\uffff')));
+}
+/**
+ * Asks before the app deletes a playlist, because all its data goes too.
+ * @param {number} idx The position in savedPlaylists.
+ */
+function askRemovePlaylist(idx) {
+  const p = savedPlaylists[idx];
+  if (!p) return;
+  showConfirmDialog(
+      '⚠️ Delete Playlist',
+      `Delete "${p.name || 'this playlist'}"? This also erases its ` +
+          'favorites, its settings, and your progress in its movies and series.',
+      () => {
+        const i = savedPlaylists.indexOf(p);
+        if (i >= 0) removePlaylist(i);
+      });
 }
 function removePlaylist(idx) {
   const removed = savedPlaylists.splice(idx, 1);
@@ -107,7 +144,7 @@ function clearAllPlaylists() {
   const removed = savedPlaylists;
   savedPlaylists = [];
   selectedPlaylistId = null;
-  if (savePlaylistsToStorage()) forgetPlaylists(removed);
+  if (savePlaylistsToStorage()) forgetPlaylists(removed, true);
   setLoadSelectedButtonEnabled(false);
   updateFocusableElements();
   focusElement(0);
@@ -168,7 +205,7 @@ function renderSavedPlaylists() {
         escapeHtml(displayUrl)}</div>${subLine}</div>
             <div class="saved-actions"><button class="edit-saved" onclick="event.stopPropagation(); editPlaylist(${
         idx});">✏️</button>
-            <button class="delete-saved" onclick="event.stopPropagation(); removePlaylist(${
+            <button class="delete-saved" onclick="event.stopPropagation(); askRemovePlaylist(${
         idx});">✕</button></div>`;
     container.appendChild(div);
   });

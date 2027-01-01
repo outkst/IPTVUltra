@@ -652,9 +652,9 @@ function nextEpisode() {
 }
 function onVodEnded() {
   if (!vodPlay.active) {
-    if (catchup && vodMode === 'live') catchupBackToLive();
+    if (catchup && vodMode === 'live') catchupEnded();
     return;
-  }  // a catch-up programme ended: back to live
+  }
 
   vodPlay.ended = true;
   saveVodProgress(true);

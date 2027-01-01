@@ -108,6 +108,10 @@ class TsCutter {
     this._synced = false;
     this._junk = 0;
     // PSI
+    /** The languages of the audio streams. */
+    this.languages = new Set();
+    /** True when the channel has DVB or teletext subtitles. */
+    this.subtitles = false;
     this._pat = {data: new Uint8Array(4096), size: 0};
     this._pmt = {data: new Uint8Array(4096), size: 0};
     this._program = 0;
@@ -445,6 +449,7 @@ class TsCutter {
         streams.push(stream);
       i = next;
     }
+    this._readInfo(s, streams);
     const video = streams.find(x => x.kind === 'video');
     const audios = streams.filter(x => x.kind === 'audio');
     if (!video && (otherVideo || (!audios.length && !this._clock))) {
@@ -456,6 +461,26 @@ class TsCutter {
     this._psi = this._makePsi(s, streams);
     this._setTracks(
         streams.filter(x => x.kind !== 'video' || x === video), video, audios);
+  }
+
+  /**
+   * Finds the languages of the audio, and the subtitles that are not in the
+   * video (DVB and teletext). Shaka Player plays only the first audio, and it
+   * does not read these subtitles.
+   * @param {!Uint8Array} s The section.
+   * @param {!Array<!Object>} streams
+   */
+  _readInfo(s, streams) {
+    this.languages = new Set();
+    this.subtitles = false;
+    for (const x of streams) {
+      for (let i = x.from; i + 2 <= x.end; i += 2 + s[i + 1]) {
+        if (s[i] === 0x0a && x.kind === 'audio' && s[i + 1] >= 3)
+          this.languages.add(
+              String.fromCharCode(...s.subarray(i + 2, i + 5)).toLowerCase());
+        if (s[i] === 0x56 || s[i] === 0x59) this.subtitles = true;
+      }
+    }
   }
 
   /**
@@ -876,7 +901,8 @@ class TsCutter {
     const segment = this._open;
     this._open = null;
     segment.index = this._count++;
-    segment.duration = end - segment.start;
+    // The DTS can go back a little before new codecs
+    segment.duration = Math.max(this._frame, end - segment.start);
     this._closedTime += segment.duration;
     this._closing = segment;
     this._closingEnd = this._time + TS_TAIL_WAIT;

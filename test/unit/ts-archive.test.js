@@ -17,7 +17,8 @@ const NOW = Date.parse('2026-12-31T20:00:00Z');
 // Each chunk is 1 segment: its start (s) and its length (s). The cutter of the
 // app has its own tests.
 const CUTTER = `TsCutter = class {
-  constructor(o) { this.o = o; this.mediaSecs = 0; this.tail = null; }
+  constructor(o) { this.o = o; this.mediaSecs = 0; this.tail = null;
+    this.languages = new Set(); this.subtitles = false; }
   push(b) {
     const s = JSON.parse(new TextDecoder().decode(b));
     if (s.error) { this.o.onError(s.error); return; }
@@ -750,6 +751,262 @@ test('a hidden app does not open the archive for a seek', async () => {
   app.document.dispatchEvent({type: 'visibilitychange'});
   await app.tick(5000);
   assert.strictEqual(app.server.requests.length, 1);
+});
+
+test('a new seek replaces a seek that waits for its media', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 70);
+  app.buffered(0, 70);
+  app.video.currentTime = 65;
+  app.run('playerStep(1)');
+  await app.tick(300);
+  app.run('playerStep(-1)');
+  await app.tick(1000);
+  app.video.currentTime = 69;
+  assert.strictEqual(app.run('catchupPos()'), 69);
+});
+
+test('the media clock starts again in each answer', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 70);
+  app.video.pause();
+  r.close();
+  for (let i = 0; i < 5; i++) await app.flush();
+  assert.match(app.last().url, /18-01/);
+  await app.media(app.last(), 0, 30);  // the positions 60 to 90
+  assert.strictEqual(stream(app, 'end'), 90);
+});
+
+test('the native pipeline stays after the archive failed', async () => {
+  const app = await setup({answer: (q) => setImmediate(() => q.close())});
+  await app.catchup(100);
+  await app.tick(20000);
+  assert.match(app.video.src, /1\.ts$/);
+  const n = app.server.requests.length;
+  for (let i = 0; i < 5; i++) {  // the provider is busy
+    app.video.error = {code: 4};
+    app.video.dispatchEvent({type: 'error'});
+    await app.tick(2600);
+    assert.match(app.video.src, /1\.ts$/);
+  }
+  assert.strictEqual(app.server.requests.length, n);
+  app.run('reloadStream()');  // the Reload button tries the archive again
+  await app.flush();
+  assert.strictEqual(app.server.requests.length, n + 1);
+});
+
+test('the full length of an archive is open for seeks', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 20);
+  assert.strictEqual(
+      app.run('clocks.length === 1 && clocks[0] > 3600000'), true);
+  const c = app.run('configs.find(x => x.streaming && x.manifest)');
+  assert.strictEqual(c.manifest.availabilityWindowOverride, Infinity);
+  assert.strictEqual(c.streaming.allowMediaSourceRecoveries, false);
+  // The media came, but Shaka Player does not permit its last second yet
+  app.video.seekable = {length: 1, start: () => 0, end: () => 12};
+  app.video.currentTime = 5;
+  app.run('catchupSeek(15)');
+  assert.strictEqual(app.video.currentTime, 5);
+  app.video.seekable = {length: 1, start: () => 0, end: () => 19};
+  await app.tick(300);
+  assert.strictEqual(app.video.currentTime, 15);
+});
+
+// ----- The end of a rewind -----
+/** A rewind of 40 min on the channel 1: its program started 60 min ago. */
+async function rewind(opt = {}) {
+  const app = await setup(opt);
+  app.run(`renderPlayerButtons = () => {};
+    channels[0].tvgId = 'a';
+    epgData.set('a', [
+      {start: ${NOW} - 7200000, stop: ${NOW} - 3600000, title: 'Before'},
+      {start: ${NOW} - 3600000, stop: ${NOW} + 3600000, title: 'Match'},
+      {start: ${NOW} + 3600000, stop: ${NOW} + 7200000, title: 'After'}]);
+    _catchupHlsFailed = ${!opt.hls};
+    selectChannel(0); stopStallWatchdog()`);
+  await app.flush();
+  // The load of the archive waits after a quick change
+  app.load = async () => {
+    for (let i = 0; i < 10; i++) await app.flush();
+    await app.tick(400);
+    for (let i = 0; i < 10; i++) await app.flush();
+  };
+  app.to = async (min) => {
+    app.run(`rewindIntoArchive(${NOW} - ${min} * 60000); stopStallWatchdog()`);
+    await app.load();
+  };
+  /** The .ts archive plays for `secs`, and its media comes in time. */
+  app.playTs = async (secs) => {
+    const r = app.last();
+    for (let t = 20; t < 20 + secs; t += 2) {
+      r.send(json({start: t, duration: 2}));
+      for (let i = 0; i < 3; i++) await app.flush();
+      await app.tick(2000);
+      app.video.currentTime += 2;
+    }
+  };
+  /** The archive ends, `secs` of media later. */
+  app.end = async (secs) => {
+    await app.tick(secs * 1000);
+    app.video.currentTime += secs;
+    app.video.readyState = 4;
+    app.video.dispatchEvent({type: 'ended'});
+    app.run('stopStallWatchdog()');
+    await app.load();
+  };
+  return app;
+}
+const prog = (app) => app.run(
+    'catchup && [catchup.prog.title, (catchup.prog.stop - Date.now()) / 1000]');
+
+test('a rewind into a program that is on continues at its end', async () => {
+  const app = await rewind();
+  await app.to(40);
+  assert.match(app.last().url, /\/40\/2026-12-31:19-20\/1\.ts$/);
+  await app.media(app.last(), 0, 20);
+  app.run('var opened = 0; enterLivePlayer = showVodOsd = () => opened++');
+  await app.playTs(2380);
+  await app.end(20);  // it is 20:40, and the picture is at 20:00
+  assert.strictEqual(prog(app)[0], 'Match');
+  assert.ok(Math.abs(prog(app)[1]) < 1);  // the part until now
+  assert.match(app.last().url, /\/4[01]\/2026-12-31:20-00\/1\.ts$/);
+  assert.strictEqual(app.run('catchupPos()'), 3600);
+  assert.strictEqual(app.run('opened'), 0);  // the banner stays closed
+  // Back to live goes to the channel that played
+  app.run('catchupBackToLive()');
+  await app.load();
+  assert.strictEqual(app.run('catchup'), null);
+  assert.strictEqual(app.run('currentChannelIndex'), 0);
+});
+
+test('a rewind continues in the next program', async () => {
+  const app = await rewind();
+  await app.to(70);  // the last 10 min of the program before
+  assert.match(app.last().url, /\/10\/2026-12-31:18-50\/1\.ts$/);
+  await app.media(app.last(), 0, 20);
+  await app.playTs(580);
+  await app.end(12);  // the last 8 s are not in the archive
+  assert.strictEqual(prog(app)[0], 'Match');
+  assert.match(app.last().url, /2026-12-31:19-00\/1\.ts$/);
+  assert.strictEqual(app.run('catchupPos()'), 0);
+});
+
+test('a rewind continues as HLS and on the native pipeline', async () => {
+  const hls = await rewind({hls: true});
+  await hls.to(40);
+  assert.match(hls.run('loads[loads.length - 1].url'), /19-00\/1\.m3u8$/);
+  await hls.end(2400);
+  const load = hls.run('loads[loads.length - 1]');
+  assert.match(load.url, /\/10[01]\/2026-12-31:19-00\/1\.m3u8$/);
+  assert.strictEqual(load.start, 3600);
+  const native = await rewind();
+  native.run(`settings.liveBuffer = 0`);
+  await native.to(40);
+  native.video.currentTime = 1200;
+  await native.end(2400);
+  assert.match(native.video.src, /\/10[01]\/2026-12-31:19-00\/1\.ts$/);
+  native.video.readyState = 1;
+  native.video.dispatchEvent({type: 'loadedmetadata'});
+  assert.strictEqual(native.video.currentTime, 3600);
+});
+
+test('a rewind goes to live when the archive has no more media', async () => {
+  const app = await rewind();
+  await app.to(40);
+  await app.media(app.last(), 0, 20);
+  await app.end(4);  // the archive is 40 min behind
+  assert.strictEqual(app.run('catchup'), null);
+  // Near the live point
+  await app.to(1);
+  await app.media(app.last(), 0, 20);
+  await app.end(50);
+  assert.strictEqual(app.run('catchup'), null);
+});
+
+test('a program from the guide goes to live at its end', async () => {
+  const app = await rewind();
+  app.run(`startCatchup(0, epgData.get('a')[0]); stopStallWatchdog()`);
+  await app.load();
+  await app.media(app.last(), 0, 20);
+  await app.end(3600);
+  assert.strictEqual(app.run('catchup'), null);
+});
+
+// ----- More tracks, and the hand-over -----
+test('a .ts source with 2 audio languages plays native', async () => {
+  for (const [info, native] of [
+           [`languages = new Set(['eng', 'spa'])`, true],
+           [`languages = new Set(['eng'])`, false],
+           [`subtitles = true`, false]]) {
+    for (const archive of [false, true]) {
+      const app = await setup();
+      app.run(`var push = TsCutter.prototype.push;
+        TsCutter.prototype.push = function(b) {
+          this.${info}; push.call(this, b); };`);
+      if (archive) {
+        await app.catchup(0);
+      } else {
+        app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+        await app.flush();
+      }
+      await app.media(app.last(), 0, 10);
+      await app.tick(10);
+      assert.strictEqual(
+          app.run('liveEngineName()') === 'native', native, info + archive);
+    }
+  }
+});
+
+test('the native pipeline gets time after each answer', async () => {
+  for (const a of [{headers: {'content-length': '5000'}}, {status: 509}]) {
+    const app = await setup({answer: () => a});
+    app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+    await app.flush();
+    await app.tick(10000);
+    assert.ok(app.run('_tsHandOverAt') > 0, JSON.stringify(a));
+  }
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.media(app.last(), 0, 10);
+  app.run(`_shakaPlayer.fire('error', new ShakaError(2, 4, 4032))`);
+  await app.flush();
+  await app.tick(10);
+  assert.strictEqual(app.video.src, 'http://tv/one.ts');
+  assert.ok(app.run('_tsHandOverAt') > 0);
+});
+
+test('1 decode error gives 1 new connection', async () => {
+  const app = await setup();
+  const r = await app.catchup(0);
+  await app.media(r, 0, 60);
+  app.run('ShakaError.Code.VIDEO_ERROR = 3016');
+  app.video.error = {code: 3};
+  app.video.dispatchEvent({type: 'error'});
+  app.run(`_shakaPlayer.fire('error', new ShakaError(2, 3, 3016))`);
+  await app.flush();
+  app.video.error = null;
+  app.video.pause();
+  await app.tick(5000);
+  assert.strictEqual(app.server.requests.length, 2);
+});
+
+test('a .ts channel leaves a new connection with no data', async () => {
+  const app = await setup();
+  app.run(`channels[0].url = 'http://tv/one.ts'; selectChannel(0)`);
+  await app.flush();
+  await app.media(app.last(), 0, 20);
+  app.video.pause();
+  app.last().close();
+  await app.flush();
+  await app.tick(40000);
+  assert.ok(app.server.requests.length > 2);
+  assert.strictEqual(
+      app.server.requests.filter((r, i, l) => !r.aborted && i).length, 1);
 });
 
 runTests();

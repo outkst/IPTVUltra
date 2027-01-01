@@ -29,7 +29,8 @@ function startStallWatchdog() {
         !vodPlay.active &&
         (_RE_LIVE_TS.test(videoPlayer.currentSrc || '') || _srcNoEnd);
     if ((videoPlayer.paused && !liveEnded) || currentChannelIndex < 0 ||
-        liveEngine.engineWait || (document.hidden && catchupStream()) ||
+        liveEngine.engineWait ||
+        (catchupStream() && (document.hidden || catchupStream().overlaps)) ||
         (liveEngineActive() &&
          (videoPlayer.readyState === 0 || liveEngine.placeholder))) {
       stallCount = 0;
@@ -623,6 +624,7 @@ function reloadStream(auto, cause) {
   const c = catchup && catchup.chIdx === currentChannelIndex ? catchup : null;
   // A catch-up continues from the position in the program
   if (c) catchupKeepPosition(c.url);
+  if (c && !isAuto) c.native = false;
   const url = c ? c.url : channels[currentChannelIndex].url;
   const wasPlaying = !videoPlayer.paused;
   videoPlayer.pause();

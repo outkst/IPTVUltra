@@ -1054,18 +1054,22 @@ function measuredAlternates(idx) {
   const pre = _activePlaylistKey + '|';
   const id = altIsEvent(ch) ? '' : (ch.tvgId || '').toLowerCase();
   const nm = altNameKey(ch);
-  const out = [];
+  const out = [], urls = new Set();
   for (const k in _streamTech) {
-    if (!k.startsWith(pre)) continue;
-    const i = chanIndexByFavId(k.slice(pre.length));
-    if (i < 0 || i === idx) continue;
+    const i = k.startsWith(pre) ? chanIndexByFavId(k.slice(pre.length)) : -1;
+    if (i >= 0) urls.add(channels[i].url);
+  }
+  urls.delete(ch.url);
+  if (!urls.size) return out;
+  // 2 rows with different names can have the same URL
+  for (let i = 0; i < channels.length; i++) {
     const c = channels[i];
-    if (c.url === ch.url) continue;
+    if (i === idx || !urls.has(c.url)) continue;
     if ((id && !altIsEvent(c) && (c.tvgId || '').toLowerCase() === id) ||
         (nm && altNameKey(c) === nm))
       out.push(i);
   }
-  return out.sort((a, b) => a - b);
+  return out;
 }
 // The rule of bestVersionOf, also when the setting is Off (the Best mark of
 // the Versions menu)

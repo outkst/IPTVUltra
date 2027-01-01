@@ -1229,6 +1229,7 @@ function onShakaError(url, err) {
     liveEngineDestroy();
     return;
   }
+  if (_tsStream) _tsHandOverAt = Date.now();
   // The archive played as HLS until a network error
   const hlsWorks =
       isShaka && cat === E.Category.NETWORK && liveEngine.segments > 0;
@@ -1309,7 +1310,7 @@ function tsStreamFailed(url, reason, refused) {
       tsProviderCount(url, 'failed');
   }
   if (tsOnly) {
-    if (stream.raw && (stream.bytes || (!refused && /^HTTP 4/.test(reason))))
+    if (stream.answered || (!refused && /^HTTP (4|509)/.test(reason)))
       _tsHandOverAt = Date.now();
     liveEngineDestroy();
     liveHandToNative(url);
@@ -1840,8 +1841,8 @@ function liveBufferRange() {
 }
 function liveBehindSecs() {
   if (!liveEngineActive()) return 0;
-  const r = liveBufferRange();
-  return Math.max(0, r.live - (videoPlayer.currentTime || 0));
+  const t = videoPlayer.currentTime || 0;
+  return Math.max(0, (Date.now() - liveWallTimeAt(t)) / 1000);
 }
 function liveGoLive() {
   if (!liveEngineActive()) return;
@@ -2382,10 +2383,9 @@ function _liveScrubLimits() {
   const now = Date.now();
   let min = now, max = now, bufStart = now;
   if (liveEngineActive()) {
-    // The same calculation as liveWallTimeAt, with 1 read of the buffer
     const r = liveBufferRange();
-    bufStart = min = now - Math.max(0, r.live - r.start) * 1000;
-    max = now - Math.max(0, r.live - r.end) * 1000;
+    bufStart = min = liveWallTimeAt(r.start, r);
+    max = liveWallTimeAt(r.end, r);
   }
   const ai = archiveChannelIdx(), ch = ai >= 0 ? channels[ai] : null;
   if (ch && !liveEngine.engineWait) {
@@ -2404,12 +2404,13 @@ function _liveSeekToWall(wall) {
   const now = Date.now();
   if (liveEngineActive()) {
     const r = liveBufferRange();
-    if (wall >= liveWallTimeAt(r.start) - 500) {
-      const t = r.live - (now - wall) / 1000;
+    if (wall >= liveWallTimeAt(r.start, r) - 500) {
+      let t = r.live - (now - wall) / 1000;
       if (t >= r.live - LIVE_EDGE_SECS) {
         liveGoLive();
         return;
       }
+      if (_tsStream) t = _tsStream.withLag(t);
       try {
         videoPlayer.currentTime = Math.max(r.start, t);
       } catch (_) { /* not seekable yet */

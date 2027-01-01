@@ -54,7 +54,10 @@ startDemoBtn.addEventListener('click', loadDemoM3U);
 clearAllBtn.addEventListener('click', () => {
   showConfirmDialog(
       '⚠️ Clear All Playlists',
-      'Are you sure you want to clear all saved playlists?', clearAllPlaylists);
+      'Are you sure you want to clear all saved playlists? This also erases ' +
+          'their favorites, their settings, and your progress in movies and ' +
+          'series.',
+      clearAllPlaylists);
 });
 
 const epgTimePrevBtn = document.getElementById('epgTimePrevBtn');
@@ -279,6 +282,8 @@ videoPlayer.addEventListener('error', function() {
   if (!videoPlayer.error)
     return;  // stale event from a source that has already been replaced (hls.js
              // → native hand-over)
+  // Shaka Player gives its own error for its source (onShakaError)
+  if (liveEngine.shaka) return;
   const code = videoPlayer.error ? videoPlayer.error.code : 0;
   const msg = code === 2 ? 'Network error' :
       code === 3         ? 'Decode error' :

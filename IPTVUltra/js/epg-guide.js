@@ -321,7 +321,7 @@ function catchupExt() {
  */
 function catchupTsPlays(url) {
   return !!catchup && catchup.url === url && !isHlsUrl(url) && tsStreamsOn() &&
-      !!_xt && !!channels[catchup.chIdx] &&
+      !!_xt && !catchup.native && !!channels[catchup.chIdx] &&
       !_catchupTsBad.has(channels[catchup.chIdx].streamId);
 }
 /**
@@ -388,6 +388,7 @@ function catchupHlsFailed(url, hlsWorks = false) {
     return;
   }
   catchupStopSeek(c);
+  c.native = true;
   // The native pipeline counts the position from the full minute
   if (!c.lead) {
     c.lead = catchupLead(c);
@@ -444,6 +445,16 @@ function catchupPos() {
   return s ? Math.max(0, s.base + t) : t;
 }
 /**
+ * Gives the last position that the player can go to. The end that Shaka Player
+ * permits is a little behind the media that came.
+ * @param {!TsArchiveStream} s
+ * @return {number} The media time (s).
+ */
+function catchupLast(s) {
+  const r = videoPlayer.seekable, end = Math.max(0, s.end - s.base - 1);
+  return r.length && !s.finished ? Math.min(end, r.end(r.length - 1)) : end;
+}
+/**
  * Goes to a position when its media came.
  * @param {!Object} c The catch-up.
  * @param {!TsArchiveStream} s Its stream.
@@ -453,8 +464,8 @@ function catchupWait(c, s, pos) {
   clearTimeout(c.timer);
   c.waits = false;
   if (catchup !== c || catchupStream() !== s) return;
-  const end = Math.max(0, s.end - s.base - 1);
-  if (pos < s.end - 1 || s.finished) {
+  const end = catchupLast(s);
+  if (pos - s.base < end || s.finished) {
     c.moveTo = -1;
     videoPlayer.currentTime = Math.min(pos - s.base, end);
     return;
@@ -491,8 +502,9 @@ function catchupSeek(pos) {
       from = b.start(i) + 0.05;
     }
     // The media that waits in the memory of the app
-    const end = s.end - s.base - 1;
+    const end = catchupLast(s);
     if (have || (t > now && (t <= end || s.finished))) {
+      c.moveTo = -1;
       videoPlayer.currentTime =
           t > now ? Math.max(now, Math.min(t, end)) : Math.max(from, t);
       return;
@@ -625,8 +637,10 @@ async function fetchXtreamEpgFull(tvgId, streamId) {
 }
 // Play a past programme from the provider archive in the live slot (Shaka
 // Player or the native pipeline, see `catchupExt`). `startAt` is the position
-// in the program (in s) where the stream starts.
-function startCatchup(chIdx, prog, startAt) {
+// in the program (in s) where the stream starts. `follow` is true after a
+// rewind: see catchupEnded. `quiet` keeps the player and the banner as they
+// are.
+function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
   const ch = channels[chIdx];
   if (!ch || !channelHasCatchup(ch)) return;
   _clearSteps();  // a step of the live stream must not move the archive
@@ -662,6 +676,8 @@ function startCatchup(chIdx, prog, startAt) {
     bestFrom: sameCh ? (catchup ? catchup.bestFrom : _bestFrom) : -1,
     bestIdx: sameCh ? (catchup ? catchup.bestIdx : _bestIdx) : -1,
     prog,
+    follow,
+    from: startAt > 0 ? startAt : 0,
     url: catchupUrl(ch, prog),
     shift: prog.start - epgUnshiftTime(prog.start),
     dur: (prog.stop - prog.start) / 1000,
@@ -694,10 +710,37 @@ function startCatchup(chIdx, prog, startAt) {
     markPlayingRows();
     updateEPGInfoPanel(ch);
   }
+  if (quiet) return;
   if (!livePlayer.active)
     enterLivePlayer();
   else
     showVodOsd();
+}
+// After a rewind, the archive continues when its stream ends, and only "Back to
+// live" goes to the live stream. The stream of a program that is on has an end:
+// the time when the archive started. Near the live point, and when the archive
+// has no more media, the live stream starts.
+const CATCHUP_FOLLOW_MS = 60 * 1000;
+const CATCHUP_MIN_SECS = 10;
+/** Does the work for the end of a catch-up. */
+function catchupEnded() {
+  const c = catchup, p = c.prog, ch = channels[c.chIdx];
+  const s = catchupStream();
+  const pos = Math.min(c.dur, catchupPos() - (s ? 0 : catchupLead(c)));
+  let at = p.start + pos * 1000;
+  // The last seconds of a program can be missing in the archive
+  if (!p.cut && at > p.stop - CATCHUP_FOLLOW_MS) at = p.stop;
+  const now = Date.now();
+  if (c.follow && ch && _xt && pos - c.from >= CATCHUP_MIN_SECS &&
+      now - at > CATCHUP_FOLLOW_MS) {
+    const next = archiveProgAt(ch, at, now);
+    if (next) {
+      diagLog('Catch-up: the archive continues');
+      startCatchup(c.chIdx, next, (at - next.start) / 1000, true, true);
+      return;
+    }
+  }
+  catchupBackToLive();
 }
 // Loads the version that plays again (the return from Movies or Series). The
 // channel that you selected stays.
@@ -756,11 +799,17 @@ function catchupBackToLive() {
 // `ARCHIVE_NATIVE_BEHIND_MS` before the live point. In the archive, the rewind
 // stops at the start of the program.
 const ARCHIVE_NATIVE_BEHIND_MS = 10000;
-// The clock time of a position in the live stream, in `Date.now()` units
-function liveWallTimeAt(t) {
+/**
+ * Gives the clock time of a position in the live stream.
+ * @param {number} t The media time (s).
+ * @param {!Object=} r The result of liveBufferRange, if the caller has it.
+ * @return {number} In `Date.now()` units.
+ */
+function liveWallTimeAt(t, r = null) {
   if (!liveEngineActive()) return Date.now();
-  const r = liveBufferRange();
-  return Date.now() - Math.max(0, r.live - t) * 1000;
+  if (!r) r = liveBufferRange();
+  const lag = _tsStream ? _tsStream.lag(t) : 0;
+  return Date.now() - (Math.max(0, r.live - t) + lag) * 1000;
 }
 // The program to play for a time on a channel. This is the EPG program that
 // contains the time, cut at `Date.now()` if it continues. If the EPG
@@ -777,10 +826,16 @@ function archiveProgAt(ch, ms, now) {
   if (p) {
     if (p.hasArchive === false && p.stop <= now) return null;
     const r = {start: p.start, stop: Math.min(p.stop, now), title: p.title};
+    if (p.stop > now) r.cut = true;                // the program continues
     if (p.tsOff !== undefined) r.tsOff = p.tsOff;  // the clock of the listing
     return r;
   }
-  return {start: Math.floor(ms / 60000) * 60000, stop: now, title: 'Archive'};
+  return {
+    start: Math.floor(ms / 60000) * 60000,
+    stop: now,
+    title: 'Archive',
+    cut: true
+  };
 }
 // Start the archive of the channel that plays, at `targetMs`. The result is
 // `false` if the channel has no archive for that time. Then the function does
@@ -800,7 +855,7 @@ function rewindIntoArchive(targetMs) {
   if (targetMs >= now || targetMs < now - ch.archive * 86400000) return false;
   const prog = archiveProgAt(ch, targetMs, now);
   if (!prog) return false;
-  startCatchup(idx, prog, (targetMs - prog.start) / 1000);
+  startCatchup(idx, prog, (targetMs - prog.start) / 1000, true);
   return true;
 }
 // Left in the live player. The result is `true` if a step of `stepSec` goes

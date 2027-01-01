@@ -11,7 +11,9 @@ and it shows a program guide (EPG).
 - **Xtream Codes and M3U.** Connect the app to a provider with a server URL,
   a username, and a password. Or, use the URL of an `.m3u` or `.m3u8`
   playlist. You can keep many playlists and change from 1 playlist to a
-  different playlist.
+  different playlist. When you delete a playlist, the app erases all its
+  data: also the favorites, the settings, and your progress in its movies and
+  series.
 - **Program guide.** Xtream playlists open in a guide. The guide shows a
   timeline, a line at the time of day, and a panel with information about the
   program that has the focus. The app gets program data only for the rows on
@@ -26,7 +28,8 @@ and it shows a program guide (EPG).
 - **Live rewind.** On HLS and `.ts` channels, the app keeps a buffer of the
   stream. You can pause live TV, rewind it, and then go to live TV again. On
   channels with an archive, the rewind continues in the archive when it gets to
-  the start of the buffer.
+  the start of the buffer. After that, the archive continues until you select
+  **Back to live**.
 - **Player.** The banner of the player shows the channel number, the current
   program, the next program, and the video format (codec, resolution, and
   frame rate). In the player, you can also select the subtitle track and the

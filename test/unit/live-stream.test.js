@@ -688,4 +688,74 @@ test('HLS stays for the setting, hls.js, and other URLs', async () => {
   assert.strictEqual(app.server.requests.length, 0);
 });
 
+test('the clock is correct after a long pause', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  const total = app.run('_tsStream._total');
+  app.run(`_shakaPlayer.range = {start: 0, end: ${total}}`);
+  app.video.buffered = {length: 1, start: () => 0, end: () => total};
+  app.video.currentTime = total - 2;
+  const behind = () => Math.round(app.run('liveBehindSecs()'));
+  assert.strictEqual(behind(), 2);
+  app.video.pause();
+  app.run(`for (let i = 0; i < 20; i++) _tsStream._segments.push({seq: 1e6 + i,
+      data: new Uint8Array(3e6), duration: 0, sent: false});
+      _tsStream._trim()`);
+  assert.strictEqual(app.run('_tsStream.full'), true);
+  await app.tick(3600000);
+  assert.strictEqual(behind(), 3602);
+  // The inverse: a step of 1 s back
+  app.run(`_liveSeekToWall(liveWallTimeAt(videoPlayer.currentTime) - 1000)`);
+  assert.ok(Math.abs(app.video.currentTime - (total - 3)) < 0.01);
+  // The download continues: the new media is live, and the old media is not
+  app.run(`_tsStream._add({data: new Uint8Array(9), duration: 4,
+      start: _tsStream._end + 3590, discontinuity: false});
+      _shakaPlayer.range = {start: 0, end: ${total} + 4}`);
+  assert.strictEqual(behind(), 3597);
+  app.video.currentTime = total + 1;
+  assert.strictEqual(behind(), 3);
+});
+
+test('a channel that is hidden during a quick change', async () => {
+  const app = await setup();
+  const show = (on) => {
+    app.document.hidden = !on;
+    app.document.dispatchEvent({type: 'visibilitychange'});
+  };
+  app.run('selectChannel(0); selectChannel(1)');
+  await app.flush();
+  show(false);
+  await app.tick(400);
+  const open = () => app.server.requests.filter((r) => !r.aborted).length;
+  assert.strictEqual(open(), 0);
+  show(true);
+  await app.flush();
+  assert.strictEqual(open(), 1);
+  await app.send(app.server.requests[app.server.requests.length - 1], STREAM);
+  app.video.pause();
+  await app.tick(20000);  // the time limit of the start is off
+  assert.match(lastLoad(app), /^iptvts/);
+});
+
+test('a stream that failed in a pause does not connect again', async () => {
+  const app = await setup();
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  app.video.pause();
+  app.run(`_tsStream._fail('test', false)`);
+  const n = app.server.requests.length;
+  app.run('_tsStream.hide(); _tsStream.show()');
+  await app.tick(1000);
+  assert.strictEqual(app.server.requests.length, n);
+});
+
+test('automatic subtitles have a track for late captions', async () => {
+  const app = await setup();
+  app.run('settings.subAuto = true');
+  const r = await app.play(0);
+  await app.send(r, STREAM);
+  assert.match(app.run('_tsStream.mainPlaylist()'), /INSTREAM-ID="CC1"/);
+});
+
 runTests();
