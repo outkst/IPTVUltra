@@ -878,7 +878,14 @@ function vodTracksItems() {
       label: shakaTextLabel(t, i),
       on: !!t.active
     }));
-    if (!subs.length)
+    const late = tsLateCaptions(subs);
+    late.forEach(name => items.push({
+      kind: 'sub',
+      tsCaption: name,
+      label: `Closed captions (${name})`,
+      on: false
+    }));
+    if (!subs.length && !late.length)
       items.push({note: 'This channel has no subtitle tracks.'});
     return items;
   }
@@ -1042,6 +1049,7 @@ function renderVodTracks() {
   if (f) f.scrollIntoView({block: 'nearest'});
 }
 function moveVodTracksFocus(dir) {
+  vodPlay.tracksWant = '';
   const items = vodPlay.tracksItems;
   let i = vodPlay.tracksFocus;
   do {
@@ -1177,6 +1185,14 @@ function engineTrackKeys(t) {
   ];
 }
 /**
+ * Gives the keys of closed captions that Shaka Player does not have yet.
+ * @param {string} name The name of the captions (CC1, svc1).
+ * @return {!Array<string>} The keys for `_livePick`.
+ */
+function tsCaptionKeys(name) {
+  return engineTrackKeys({language: name});
+}
+/**
  * Finds the track that the user selected before a reload.
  * @param {!Array<!Object>} tracks The tracks of the engine.
  * @param {?Array<string>|undefined} pick The keys of the selected track
@@ -1229,6 +1245,20 @@ function applyShakaTrackPrefs() {
   } catch (_) { /* not loaded yet */
   }
   updateVodTracksHint();
+  // The tracks of a channel that loads come after the menu opened
+  if (vodTracksOpen()) renderVodTracksAgain();
+}
+/** Shows the open menu again, with the focus on the same track. */
+function renderVodTracksAgain() {
+  const was = vodPlay.tracksItems[vodPlay.tracksFocus];
+  const label = vodPlay.tracksWant || (was && was.label);
+  renderVodTracks();
+  const i = vodPlay.tracksItems.findIndex(it => it.kind && it.label === label);
+  if (i < 0) return;
+  vodPlay.tracksWant = '';
+  if (i === vodPlay.tracksFocus) return;
+  vodPlay.tracksFocus = i;
+  renderVodTracks();
 }
 // Settings language preferences applied to hls.js renditions when a channel
 // announces them
@@ -1271,6 +1301,13 @@ function activateVodTrack() {
     showVodOsd();
     return;
   }  // OK resets the offset
+  if (it.tsCaption) {
+    // Shaka Player gets the captions when it loads the channel again
+    _livePick.sub = tsCaptionKeys(it.tsCaption);
+    vodPlay.tracksWant = it.label;
+    reloadStream(false, 'captions');
+    return;
+  }
   if (it.shaka !== undefined && liveEngine.shaka) {
     const p = liveEngine.shaka;
     try {
@@ -1330,6 +1367,9 @@ function activateVodTrack() {
       t.mode = t === it.track ? 'showing' : 'disabled';
     });
     vodPlay.subManual = true;
+    // The tracks of the media service can come after this selection
+    const u = activeUms();
+    if (u) u.subManual = true;
   } else {
     getAudioTracks().forEach(t => {
       t.enabled = t === it.track;

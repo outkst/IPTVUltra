@@ -99,6 +99,7 @@ const DEFAULT_SETTINGS = {
   subAuto: false,
   liveBuffer: 5,
   liveEngine: 'shaka',
+  xtreamStream: 'ts',
   autoNext: true,
   bestVersion: true,
   ppvEvents: 'hide',
@@ -120,6 +121,9 @@ const LIVE_BUFFER_OPTIONS = [
 // also reads E-AC-3 audio in MPEG-TS segments, which hls.js cannot read.
 const LIVE_ENGINE_OPTIONS =
     [{v: 'shaka', label: 'Shaka Player'}, {v: 'hls', label: 'hls.js'}];
+// How Shaka Player gets an Xtream live channel (see live-stream.js)
+const XTREAM_STREAM_OPTIONS =
+    [{v: 'ts', label: 'Continuous'}, {v: 'hls', label: 'Segments (HLS)'}];
 // Groups of event channels (PPV) whose names carry the event time: sort by
 // start time, optionally hide finished ones
 const PPV_EVENT_OPTIONS = [
@@ -266,6 +270,22 @@ function perfMark(label) {
   _perfMarks.push({label, t: Math.round(performance.now())});
 }
 perfMark('script-start');
+
+/**
+ * Runs a function after the browser painted the current state of the page. A
+ * hidden page gets no animation frames, thus a timer also starts the function.
+ * @param {function()} fn The function.
+ */
+function afterPaint(fn) {
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
+  requestAnimationFrame(() => setTimeout(go, 0));
+  setTimeout(go, 500);
+}
 
 /**
  * Gives a copy of a string that has no reference to a larger string. In V8, a
@@ -717,6 +737,7 @@ const vodPlay = {
   audioManual: false,
   tracksFocus: 0,
   tracksItems: [],
+  tracksWant: '',  // the label of the row that gets the focus after a load
   ums: null,  // webOS media-service pipeline info: { mediaId, sub, subTracks,
               // audioTracks, video, selectedSub, selectedAudio, keys }
   syncMs: 0

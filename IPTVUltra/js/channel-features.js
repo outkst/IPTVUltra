@@ -1039,6 +1039,34 @@ function heightClass(h) {
 function bestVersionOf(idx) {
   return settings.bestVersion === false ? -1 : betterMeasuredVersion(idx);
 }
+/**
+ * Gives the alternate sources of a channel that have a measurement. The index
+ * of alternateSources reads the names of all channels. Before the app needs
+ * that index, this function compares only the channels with a measurement (a
+ * maximum of STREAM_TECH_MAX). Thus, the first channel does not wait for the
+ * index.
+ * @param {number} idx The index of the channel.
+ * @return {!Array<number>} The indexes, in ascending sequence.
+ */
+function measuredAlternates(idx) {
+  if (_altIndex || _altSources.has(idx)) return alternateSources(idx);
+  const ch = channels[idx];
+  const pre = _activePlaylistKey + '|';
+  const id = altIsEvent(ch) ? '' : (ch.tvgId || '').toLowerCase();
+  const nm = altNameKey(ch);
+  const out = [];
+  for (const k in _streamTech) {
+    if (!k.startsWith(pre)) continue;
+    const i = chanIndexByFavId(k.slice(pre.length));
+    if (i < 0 || i === idx) continue;
+    const c = channels[i];
+    if (c.url === ch.url) continue;
+    if ((id && !altIsEvent(c) && (c.tvgId || '').toLowerCase() === id) ||
+        (nm && altNameKey(c) === nm))
+      out.push(i);
+  }
+  return out.sort((a, b) => a - b);
+}
 // The rule of bestVersionOf, also when the setting is Off (the Best mark of
 // the Versions menu)
 function betterMeasuredVersion(idx) {
@@ -1051,7 +1079,7 @@ function betterMeasuredVersion(idx) {
       own && own.fps ? own.fps : Infinity;  // with no measurement, only a
                                             // higher class counts
   let best = -1;
-  for (const i of alternateSources(idx)) {
+  for (const i of measuredAlternates(idx)) {
     if (_bestFailed.has(i) || !channels[i]) continue;
     const t = streamTechOf(channels[i], i);
     if (!t) continue;
@@ -1259,9 +1287,12 @@ document.addEventListener('keyup', e => {
 // ----- Direct channel number entry -----
 // Digits on the remote (in Live, guide or channel list, and in the live player)
 // type a provider channel number into an overlay; after 2 s without another
-// digit (or at 5 digits) the channel is selected.
+// digit (0.7 s when no channel number is longer, or at 5 digits) the channel is
+// selected.
 let _digitBuf = '';
 let _digitTimer = null;
+const DIGIT_WAIT_MS = 2000;
+const DIGIT_LAST_WAIT_MS = 700;
 function digitOverlay() {
   let el = document.getElementById('chNumOverlay');
   if (!el) {
@@ -1299,6 +1330,20 @@ function digitEntryAllowed() {
   if (_isTextInput(document.activeElement)) return false;
   return !_chanByNum.size ? false : true;
 }
+/**
+ * Tells if a channel number starts with the digits and is longer.
+ * @param {string} digits The digits that you typed.
+ * @return {boolean} True when a further digit can give a channel.
+ */
+function longerChannelNumber(digits) {
+  const s = digits.replace(/^0+/, '');
+  if (!s) return true;
+  for (const n of _chanByNum.keys()) {
+    const t = String(n);
+    if (t.length > s.length && t.startsWith(s)) return true;
+  }
+  return false;
+}
 function onDigitKey(d) {
   if (_digitTimer) clearTimeout(_digitTimer);
   _digitBuf = (_digitBuf + d).slice(0, 5);
@@ -1307,7 +1352,11 @@ function onDigitKey(d) {
     commitDigits();
     return;
   }
-  _digitTimer = setTimeout(commitDigits, 2000);
+  // A short wait when a further digit cannot give a channel. With no wait, the
+  // last digits of an incorrect number would start a new number.
+  _digitTimer = setTimeout(
+      commitDigits,
+      longerChannelNumber(_digitBuf) ? DIGIT_WAIT_MS : DIGIT_LAST_WAIT_MS);
 }
 // Stops a channel number that you typed. The app calls it when it goes out of
 // the live view.

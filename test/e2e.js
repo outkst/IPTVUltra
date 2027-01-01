@@ -17,6 +17,41 @@ const check = (name, ok, info = '') => {
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/**
+ * Returns the launch options that are different on each computer. Puppeteer
+ * finds Google Chrome in its usual directory on Windows, Linux, and macOS.
+ * CHROME_PATH selects a different file. Chromium is not sufficient when it has
+ * no H.264 and AAC.
+ */
+function chromeOptions() {
+  const file = process.env.CHROME_PATH;
+  const args = [
+    '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
+    // Keep the page active when the screen of the PC locks
+    '--disable-features=CalculateNativeWinOcclusion',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding'
+  ];
+  // The sandbox of Chrome does not operate for root or in most CI containers
+  const root = !!process.getuid && process.getuid() === 0;
+  if (process.env.CI || root) args.push('--no-sandbox');
+  return Object.assign(
+      {args}, file ? {executablePath: file} : {channel: 'chrome'});
+}
+
+/**
+ * The programs of the mock server change at each half hour, and the guide
+ * changes at each hour. Some checks of the guide compare the current program
+ * with the program that the server sent before. Thus, the suite does not start
+ * in the last 2 minutes of a half hour.
+ */
+async function waitForSlot() {
+  const left = 1800000 - Date.now() % 1800000;
+  if (left > 120000) return;
+  console.log(`Wait ${Math.ceil(left / 1000)} s for the next half hour`);
+  await sleep(left + 1000);
+}
+
 // Rewind into the archive: Left in the live player of an archive channel
 // continues in the archive. The suite has the buffer Off (the <video> element
 // without hls.js), so the archive starts 10 s behind live. The mock clip is
@@ -117,19 +152,11 @@ async function rewindIntoArchiveTests(page) {
 const stats = async () => (await fetch(BASE + '/__stats')).json();
 
 (async () => {
-  const browser = await puppeteer.launch({
-    executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    headless: true,
-    args: [
-      '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
-      '--no-sandbox',
-      // Keep the page active when the screen of the PC locks
-      '--disable-features=CalculateNativeWinOcclusion',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding'
-    ],
-    defaultViewport: {width: 1920, height: 1080},
-  });
+  await waitForSlot();
+  const browser = await puppeteer.launch(Object.assign(
+      {headless: true, defaultViewport: {width: 1920, height: 1080}},
+      chromeOptions()));
+  console.log(`Browser: ${await browser.version()} on ${process.platform}`);
   const page = await browser.newPage();
   const errors = [];
   page.on('pageerror', e => {
@@ -3214,6 +3241,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
     await sleep(400);
     await page.evaluate(() => {
       window.__ums.calls.length = 0;
+      // The mock has no media for this channel. A retry would start the tracks
+      // again during the checks.
+      ERROR_RETRY_MS = 60000;
       zapChannel(1);
     });
     await page.waitForFunction(
@@ -3288,6 +3318,9 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
                     window.__ums.calls.filter(c => c[0] === 'setSubtitleEnable')
                         .pop() ||
                     [])[1])));
+    await page.evaluate(() => {
+      ERROR_RETRY_MS = 500;
+    });
     await back();
     await back();
     check(
@@ -4533,7 +4566,8 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
       'Shaka Player hands a channel with an empty video buffer to the native pipeline',
       snovid.broken === 1 && !snovid.shaka &&
           /\/hls50noidr\//.test(snovid.src) &&
-          /no video after 3 segments/.test(snovid.fail || '') &&
+          // Chrome 142 and later play HLS too, and then give their own error
+          /no video after 3 segments|MediaError/.test(snovid.fail || '') &&
           snovid.log.some(m => /video buffer is empty/.test(m)),
       JSON.stringify(snovid));
   // A relay that restarts and whose first URL answers HTTP 509 on each
@@ -5277,6 +5311,100 @@ const stats = async () => (await fetch(BASE + '/__stats')).json();
   check(
       'a new channel list clears the caches that keep the old list',
       lcache.join() === 'true,,', JSON.stringify(lcache));
+  // ----- The continuous stream of an Xtream live channel
+  await fetch(BASE + '/__reset');
+  const tsPlay = async (id, secs = 1) => {
+    await page.evaluate((url) => {
+      settings.xtreamStream = 'ts';
+      channels[1].url = url;
+      selectChannel(1);
+    }, `${BASE}/live/user/pass/${id}.m3u8`);
+    await page
+        .waitForFunction(
+            (min, url) => liveEngine.url === url &&
+                liveEngine.segments >= 1 && !videoPlayer.paused &&
+                videoPlayer.readyState >= 3 &&
+                videoPlayer.currentTime > min,
+            {timeout: 25000}, secs, `${BASE}/live/user/pass/${id}.m3u8`)
+        .catch(() => {});
+    return page.evaluate(() => ({
+                           stream: !!_tsStream,
+                           segments: liveEngine.segments,
+                           t: +videoPlayer.currentTime.toFixed(1),
+                           ready: videoPlayer.readyState,
+                           w: videoPlayer.videoWidth,
+                           broken: _hlsBroken.has(liveEngine.url),
+                           log: _diagLog.slice(-4).map(d => d.msg)
+                         }));
+  };
+  const ts1 = await tsPlay(9001, 9);
+  const ts1s = await stats();
+  check(
+      'continuous stream: the channel plays from 1 connection, with no HLS',
+      ts1.stream && ts1.segments >= 4 && ts1.t >= 9 && ts1.w > 0 &&
+          ts1s.ts_total['9001'] === 1 && !ts1s.ts_playlists['9001'],
+      JSON.stringify({ts1, ts1s: [ts1s.ts_total, ts1s.ts_playlists]}));
+  const ts1b = await page.evaluate(() => {
+    const r = liveBufferRange();
+    const line = _tsStream.statsLine();
+    return {
+      tech: liveEngine.tech,
+      back: videoPlayer.currentTime - r.start,
+      gaps: videoPlayer.buffered.length,
+      line
+    };
+  });
+  check(
+      'continuous stream: the codec line, the rewind buffer, and no gap',
+      /H\.264/.test(ts1b.tech) && ts1b.back > 5 && ts1b.gaps === 1 &&
+          /1 connection /.test(ts1b.line),
+      JSON.stringify(ts1b));
+  const ts1r = await page.evaluate(async () => {
+    const from = videoPlayer.currentTime;
+    videoPlayer.currentTime = from - 5;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000 && videoPlayer.currentTime < from - 3)
+      await new Promise(r => setTimeout(r, 100));
+    return {from, now: videoPlayer.currentTime, paused: videoPlayer.paused};
+  });
+  check(
+      'continuous stream: it plays after a seek back of 5 s',
+      ts1r.now >= ts1r.from - 3 && !ts1r.paused, JSON.stringify(ts1r));
+  const ts4 = await tsPlay(9004, 12);
+  const ts4s = await stats();
+  check(
+      'continuous stream: it continues when the provider closes the connection',
+      ts4.stream && ts4.t >= 12 && ts4s.ts_total['9004'] >= 2 &&
+          ts4s.ts_open['9004'] <= 1 && !ts4s.ts_open['9001'] &&
+          ts4s.ts_max <= 1,
+      JSON.stringify(
+          {ts4, total: ts4s.ts_total, open: ts4s.ts_open, max: ts4s.ts_max}));
+  for (const [id, why] of [[9002, 'HTTP 403'], [9003, 'a playlist']]) {
+    const r = await tsPlay(id);
+    const st = await stats();
+    check(
+        `continuous stream: ${why} as the answer plays the channel as HLS`,
+        !r.stream && r.t >= 1 && !r.broken &&
+            st.ts_playlists[id] >= 1,
+        JSON.stringify(r));
+  }
+  await page.evaluate(() => tsForgetFailures());
+  const ts5 = await tsPlay(9005);
+  check(
+      'continuous stream: a provider with no fast start plays',
+      ts5.stream && ts5.t >= 1, JSON.stringify(ts5));
+  // The app stops the download: an account can have only 1 connection
+  await page.evaluate(() => {
+    videoPlayer.pause();
+    liveEngineDestroy();
+    tsForgetFailures();
+  });
+  await sleep(500);
+  const tsEnd = await stats();
+  check(
+      'continuous stream: no connection stays open after the stop',
+      Object.values(tsEnd.ts_open).every(n => n === 0),
+      JSON.stringify(tsEnd.ts_open));
   await page.evaluate(u => {
     channels[1].url = u;
     settings.liveBuffer = 0;

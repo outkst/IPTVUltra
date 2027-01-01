@@ -2,7 +2,7 @@
 
 The tests operate the app in Chrome without a window, with a mock Xtream Codes
 server. Thus, a TV is not necessary. You must have Node.js, Python 3, and
-Google Chrome in its usual directory.
+Google Chrome. The tests operate on Windows, Linux, and macOS.
 
 Use these commands:
 
@@ -10,12 +10,50 @@ Use these commands:
 cd test
 npm install
 python mock_server.py 3000      # terminal 1: mock provider (user/pass) + app at http://localhost:8765
-node e2e.js                     # terminal 2: 345 checks, exit code 1 on a failure
+node e2e.js                     # terminal 2: the checks, exit code 1 on a failure
 node load_order.js              # no server necessary: the load order of IPTVUltra/js/
 node unit/run.js                # no server or browser necessary: the unit tests
 ```
 
 The argument of `mock_server.py` is the number of live channels.
+
+On Linux and macOS, use `python3` and not `python`.
+
+`e2e.js` finds Google Chrome in its usual directory. To use a different file,
+set `CHROME_PATH` to its full path:
+
+```bash
+CHROME_PATH=/opt/chrome-beta/chrome node e2e.js
+```
+
+The browser must play H.264 and AAC. Some versions of Chromium cannot do
+this, and then many checks fail.
+
+As the `root` user, or when the variable `CI` is set, the suite starts Chrome
+with `--no-sandbox`. Chrome does not start as `root` with its sandbox.
+
+The suite does not start in the last 2 minutes of a half hour. It waits for
+the next half hour, because the current program of the mock guide changes at
+that time.
+
+## Tests on GitHub
+
+`.github/workflows/tests.yml` runs all the tests on GitHub for each push and
+for each pull request. A pull request from a branch of this repository does
+not run the tests again, because the push already did. The workflow has 2
+jobs:
+
+- **Unit tests**: `unit/run.js` and `load_order.js`.
+- **End-to-end tests**: the mock server with 3000 channels, and `e2e.js` with
+  the Google Chrome of the GitHub computer (Linux).
+
+When a check fails, its name and its data show as an error on the page of the
+run. Thus, it is not necessary to read the log. When a test stops before its
+end, the error has the last 20 lines. The summary of the run has the number
+of good checks, the time, and the full text.
+
+To run the tests of a commit again, select **Re-run jobs** on the page of the
+run.
 
 ## Time of the suite
 
@@ -60,3 +98,30 @@ with a different copy of the app, set `APP_DIR` to its directory.
 `get_short_epg` requests that the app sent. The tests use this number to
 examine the EPG loader, which must get EPG data only for the rows on the
 screen.
+
+### Continuous MPEG-TS streams
+
+Some channels also have 1 endless MPEG-TS stream, as an Xtream provider sends
+it: `/live/user/pass/<ID>.ts`. The server makes it from the frames of
+`fixtures/hls50`. The time stamps are continuous. The same channel as an HLS
+live playlist is `/live/user/pass/<ID>.m3u8`.
+
+| ID   | The `.ts` URL                                                       |
+| ---- | ------------------------------------------------------------------- |
+| 9001 | Sends the last 6 to 8 s immediately, then continues in real time    |
+| 9002 | Answers HTTP 403                                                    |
+| 9003 | Answers HTTP 200 with the text of a playlist (`#EXTM3U`)            |
+| 9004 | Closes after 4 s. The next request gets the last seconds again       |
+| 9005 | Sends no data in advance: real time from the start                  |
+
+All other IDs answer HTTP 404. These channels are not in the channel list of
+the mock provider.
+
+`/__stats` shows these values:
+
+- `ts_open`: the number of open `.ts` connections for each ID.
+- `ts_max`: the maximum number of open `.ts` connections at the same time, for
+  all IDs together. `/__reset` sets it to the number of connections that are
+  open.
+- `ts_total`: the number of `.ts` requests for each ID.
+- `ts_playlists`: the number of `.m3u8` requests for each ID.

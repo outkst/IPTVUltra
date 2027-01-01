@@ -412,6 +412,7 @@ function shakaResponseFilter(player) {
   return async (type, response) => {
     const load = _shakaLoad;
     if (type !== RT.MANIFEST || !load || liveEngine.shaka !== player) return;
+    if (load.stream) return;  // the app made this playlist
     // A request of this filter: the filter does not examine it 2 times
     if (response.originalRequest && response.originalRequest.iptvRaw) return;
     const url = load.url;
@@ -558,6 +559,8 @@ function liveEngineDestroy(keepShaka = false) {
     }
   }
   _shakaLoad = null;
+  stopShakaLoading();
+  tsStop();
   shakaReleaseRequests();
   liveEngine.engineWait = '';
   liveEngine.nativeWait = '';
@@ -772,33 +775,89 @@ const SHAKA_RETRY = {
   backoffFactor: 2,
   fuzzFactor: 0.5
 };
+// The download speed that Shaka Player measured, in bits per second. Shaka
+// Player starts each channel with an estimate of 1 Mbps. With a playlist of
+// more than 1 quality, it downloaded a segment of a low quality, measured the
+// speed, and downloaded the same segment again in a better quality before the
+// picture came. Thus, each channel starts with the last measured speed. The
+// value stays for the first channel of the next start of the app.
+const SHAKA_SPEED_KEY = 'iptv_shaka_speed';
+let _shakaSpeed = +loadJson(SHAKA_SPEED_KEY, 0) || 0;
+/**
+ * Keeps the download speed that Shaka Player measured.
+ * @param {!Object} player The Shaka Player.
+ */
+function noteShakaSpeed(player) {
+  let bps = 0;
+  try {
+    bps = Math.round(player.getStats().estimatedBandwidth);
+  } catch (_) { /* not loaded */
+  }
+  if (!(bps > 0) || !isFinite(bps)) return;
+  // Before the first measurement, the statistics give the start value
+  const net = navigator.connection;
+  if (bps === player.getConfiguration().abr.defaultBandwidthEstimate ||
+      (net && bps === net.downlink * 1e6))
+    return;
+  // A small change is not important, and each write uses the TV storage
+  if (_shakaSpeed && Math.abs(bps - _shakaSpeed) < _shakaSpeed * 0.2) return;
+  _shakaSpeed = bps;
+  saveJson(SHAKA_SPEED_KEY, bps);
+}
 /**
  * Gives the configuration of a Shaka Player for a live channel.
  * @param {number} secs The buffer ahead of and behind the playhead, in
  *     seconds.
+ * @param {boolean=} archive True for a catch-up.
+ * @param {boolean=} stream True for a continuous stream.
  * @return {!Object} The configuration.
  */
-function shakaConfig(secs) {
+function shakaConfig(secs, archive = false, stream = false) {
   return {
+    abr: _shakaSpeed > 0 ?
+        {defaultBandwidthEstimate: _shakaSpeed, useNetworkInformation: false} :
+        {},
     streaming: {
       bufferingGoal: secs,  // fetch this far ahead, so a pause can be resumed
                             // from the buffer
       bufferBehind: secs,   // keep this much behind the playhead for rewind
-      rebufferingGoal: 2,
+      // The segments of a continuous stream are in memory, thus the picture
+      // does not wait for 2 s of media. After the start, the goal is 2 s (see
+      // shakaOnSegment).
+      rebufferingGoal: stream ? TS_START_BUFFER_SECS : SHAKA_REBUFFER_SECS,
+      // The wait before the next look for a new segment
+      updateIntervalSeconds: stream ? 0.25 : 1,
+      // With the default (2 s), Shaka Player also downloads the segment before
+      // the start position. A live channel starts at the start of a segment,
+      // thus it does not use that segment. A seek in a catch-up can use it.
+      inaccurateManifestTolerance: archive ? 2 : 0,
       retryParameters: Object.assign({}, SHAKA_RETRY, {maxAttempts: 4}),
       lowLatencyMode: false,
       segmentPrefetchLimit: 0
     },
     manifest: {
-      retryParameters: SHAKA_RETRY,
+      updatePeriod: -1,  // the time between 2 segments
+      // The playlist of a continuous stream waits for the next segment: no
+      // limit for the time (a long pause, or a new connection)
+      retryParameters: stream ? Object.assign({}, SHAKA_RETRY, {
+        timeout: 0,
+        stallTimeout: 0,
+        connectionTimeout: 0
+      }) :
+                                SHAKA_RETRY,
       // The seek range of a live stream is the playlist window. The buffer
       // behind the playhead must stay seekable, and the playhead must not go
       // back to the live edge by itself.
       availabilityWindowOverride: secs * 2,
-      hls: {liveSegmentsDelay: 3}
+      // The multivariant playlist of a continuous stream has no CODECS. With
+      // no guess, Shaka Player reads the codecs in the segment.
+      hls: {liveSegmentsDelay: 3, disableCodecGuessing: stream}
     }
   };
 }
+// The media that is necessary to start, and to continue after a stall (s)
+const SHAKA_REBUFFER_SECS = 2;
+const TS_START_BUFFER_SECS = 0.5;
 let _shakaPolyfilled = false;
 // The text displayer of Shaka Player. Shaka Player 5 has no public method for
 // the text visibility, and selectTextTrack alone left a caption track
@@ -825,10 +884,71 @@ function shakaSelectText(p, track) {
 // destroy. The player is detached when a different source takes the <video>
 // (the native pipeline, hls.js, or VOD).
 let _shakaPlayer = null;
-// The load that plays ({url, n}). The response filter compares it after each
-// wait, because the player is the same for each channel.
+// The load that plays ({url, uri, stream, n}). `uri` is the URL that Shaka
+// Player gets: the URL of the channel, or the playlist of a continuous stream.
+// The response filter compares it after each wait, because the player is the
+// same for each channel.
 let _shakaLoad = null;
 let _shakaLoads = 0;
+// A new load of Shaka Player waits until the previous load stops, and Shaka
+// Player does not stop the download of that load. Thus, a channel change
+// during the start of a channel waited for the end of a segment that no
+// channel used. The app stops the requests of a load that it does not need:
+// they fail, and then the load fails.
+let _shakaLoading = null;   // the load that did not complete
+let _shakaStopping = null;  // the load that the app stops
+const _shakaRequests = new Set();  // functions that stop the requests
+/**
+ * Puts the HTTP requests of Shaka Player through the app, so that the app can
+ * stop them.
+ */
+function trackShakaRequests() {
+  const net = shaka.net, engine = net.NetworkingEngine;
+  const E = shaka.util.Error;
+  const send = net.HttpFetchPlugin.isSupported() ? net.HttpFetchPlugin.parse :
+                                                   net.HttpXHRPlugin.parse;
+  // An error with no retry. OPERATION_ABORTED is not usable: the HLS parser
+  // ignores it, and the load does not end.
+  const stopped = () => new E(
+      E.Severity.CRITICAL, E.Category.NETWORK, E.Code.HTTP_ERROR, '', null,
+      engine.RequestType.MANIFEST);
+  const track = send => (uri, ...args) => {
+    // The first request of the next load: the previous load ended
+    if (_shakaStopping && _shakaLoad && uri === _shakaLoad.uri)
+      _shakaStopping = null;
+    if (_shakaStopping)
+      return shaka.util.AbortableOperation.failed(stopped());
+    const op = send(uri, ...args);
+    let stop = null;
+    const promise = new Promise((resolve, reject) => {
+      stop = () => {
+        reject(stopped());
+        op.abort();
+      };
+      op.promise.then(resolve, reject);
+    });
+    const done = () => _shakaRequests.delete(stop);
+    _shakaRequests.add(stop);
+    promise.then(done, done);
+    return new shaka.util.AbortableOperation(promise, () => op.abort());
+  };
+  for (const scheme of ['http', 'https'])
+    engine.registerScheme(
+        scheme, track(send), engine.PluginPriority.APPLICATION, true);
+  engine.registerScheme(
+      TS_SCHEME, track(tsSchemeRequest), engine.PluginPriority.APPLICATION,
+      true);
+}
+/**
+ * Stops the requests of a load that did not complete. After the load, Shaka
+ * Player stops its requests without help.
+ */
+function stopShakaLoading() {
+  if (!_shakaLoading) return;
+  _shakaStopping = _shakaLoading;
+  _shakaLoading = null;
+  for (const stop of [..._shakaRequests]) stop();
+}
 /**
  * Gives the Shaka Player of the app, and makes it the first time.
  * @return {!Object} The Shaka Player.
@@ -841,6 +961,7 @@ function shakaPlayer() {
       shaka.polyfill.installAll();
     } catch (_) { /* the polyfills are optional */
     }
+    trackShakaRequests();
   }
   const player = new shaka.Player();
   try {
@@ -850,7 +971,9 @@ function shakaPlayer() {
   } catch (_) { /* the default displayer stays */
   }
   player.addEventListener('error', e => {
-    if (liveEngine.shaka === player) onShakaError(liveEngine.url, e.detail);
+    // Not an error of a load that the app stops: the URL is the next one
+    if (liveEngine.shaka === player && !_shakaStopping)
+      onShakaError(liveEngine.url, e.detail);
   });
   player.addEventListener('trackschanged', applyShakaTrackPrefs);
   player.addEventListener('audiotrackschanged', applyShakaTrackPrefs);
@@ -865,6 +988,13 @@ function shakaPlayer() {
   _shakaPlayer = player;
   return player;
 }
+// A channel change that stops the start of a different channel waits for this
+// time. Thus, a user who pushes CH+ many times opens only the first and the
+// last stream: the provider counts each stream for approximately 15 s, and an
+// account can have only 1 connection.
+const QUICK_ZAP_MS = 300;
+let _shakaQuickAt = 0;
+let _tsToHls = false;  // true while tsStreamFailed loads the channel as HLS
 /**
  * Starts the Shaka Player on a live channel or on a catch-up. `loadLiveSource`
  * has reset the state of `liveEngine` before the call.
@@ -872,21 +1002,59 @@ function shakaPlayer() {
  */
 function loadShakaSource(url) {
   const player = shakaPlayer();
-  const load = {url, n: ++_shakaLoads};
+  const archive = !!catchup && catchup.url === url;
+  const tsUrl = archive ? '' : tsLiveUrl(url);
+  const stream = tsUrl ?
+      new TsLiveStream(
+          tsUrl,
+          (s, reason, refused) => {
+            if (_tsStream === s) tsStreamFailed(url, reason, refused);
+          },
+          secs => videoPlayer.paused ||
+              stallBufferedEnd() - videoPlayer.currentTime > secs) :
+      null;
+  const load =
+      {url, uri: stream ? stream.playlistUrl : url, stream, n: ++_shakaLoads};
+  // Not for the change of 1 channel from its continuous stream to HLS
+  const quick = !_tsToHls &&
+      (!!_shakaStopping || Date.now() - _shakaQuickAt < QUICK_ZAP_MS);
+  if (quick) _shakaQuickAt = Date.now();
   liveEngine.shaka = player;
   _shakaLoad = load;
-  player.configure(shakaConfig(settings.liveBuffer * 60));
+  _tsStream = stream;
+  // The download starts while Shaka Player stops the previous channel
+  if (stream && !quick) stream.start();
+  player.configure(shakaConfig(settings.liveBuffer * 60, archive, !!stream));
   // A catch-up starts at its position in the programme
-  const start =
-      catchup && catchup.url === url && catchup.seekTo ? catchup.seekTo : null;
+  const start = archive && catchup.seekTo ? catchup.seekTo : null;
   afterLiveTeardown(() => {
     if (_shakaLoad !== load) return;
     const ready = player.getMediaElement() === videoPlayer ?
         Promise.resolve() :
         player.attach(videoPlayer);
-    ready.then(() => _shakaLoad === load ? player.load(url, start) : null)
+    ready
+        .then(
+            () => quick ? new Promise(r => setTimeout(r, QUICK_ZAP_MS)) : null)
+        .then(() => {
+          if (_shakaLoad !== load) return null;
+          _shakaLoading = load;
+          if (!stream) return player.load(url, start);
+          stream.start();
+          return player.load(load.uri, start, 'application/x-mpegurl')
+              .then(() => {
+                // Shaka Player waits for the length of 1 segment before it
+                // gets the next playlist. A new period starts a request
+                // immediately, and the playlist waits for the next segment.
+                if (_shakaLoad === load)
+                  player.configure({manifest: {updatePeriod: 0.2}});
+              });
+        })
         .catch(e => {
           if (_shakaLoad === load) onShakaError(url, e);
+        })
+        .then(() => {
+          if (_shakaLoading === load) _shakaLoading = null;
+          if (_shakaStopping === load) _shakaStopping = null;
         });
   });
 }
@@ -960,6 +1128,17 @@ function onShakaError(url, err) {
   // The app changed the source during a load (LOAD_INTERRUPTED,
   // OPERATION_ABORTED)
   if (isShaka && err.category === E.Category.PLAYER) return;
+  // A codec that the TV cannot play as MSE is the same in the HLS segments:
+  // the native pipeline plays the channel
+  if (_tsStream &&
+      !(isShaka && err.code === E.Code.CONTENT_UNSUPPORTED_BY_BROWSER)) {
+    tsStreamFailed(
+        url,
+        isShaka ? `Shaka Player ${err.category}/${shakaCodeName(err.code)}` :
+                  err.message || String(err),
+        true);
+    return;
+  }
   const code = isShaka ? err.code : 0, cat = isShaka ? err.category : 0;
   const name = isShaka ? shakaCodeName(code) : (err.message || String(err));
   const data = Array.isArray(err.data) ? err.data : [];
@@ -1009,6 +1188,38 @@ function onShakaError(url, err) {
         `The provider did not start this channel in ${
             HLS_RELAY_WAIT_MAX_MS / 1000} s.`);
   }
+}
+/**
+ * Plays a channel as HLS, because its continuous stream is not usable.
+ * @param {string} url The URL of the channel.
+ * @param {string} reason
+ * @param {boolean} refused True when a new try cannot help.
+ */
+function tsStreamFailed(url, reason, refused) {
+  if (liveEngine.url !== url || !_tsStream) return;
+  // A paused channel with a picture stays, and it can play to the end of the
+  // buffer. The change to HLS occurs when you resume.
+  const stream = _tsStream;
+  if (videoPlayer.paused && videoPlayer.readyState >= 2 && !document.hidden) {
+    videoPlayer.addEventListener('play', () => {
+      if (_tsStream === stream) tsStreamFailed(url, reason, refused);
+    }, {once: true});
+    return;
+  }
+  diagLog(`Continuous stream failed: ${reason}${
+      document.hidden ? ' (app hidden)' : ' → HLS'}`);
+  noteStreamFail('Continuous stream', reason, '');
+  if (document.hidden) {
+    liveEngine.resumeUrl = url;
+    liveEngineDestroy();
+    return;
+  }
+  _tsRefused.set(url, refused ? Infinity : Date.now() + TS_REFUSED_MS);
+  if (!stream.played) tsProviderCount(url, 'failed');
+  _tsToHls = true;
+  loadLiveSource(url);
+  _tsToHls = false;
+  videoPlayer.play().catch(() => {});
 }
 // Seen on the C4 (2026-10-26, one 4K channel): the relay of the provider
 // restarted, and the redirect URL of the first playlist then answered HTTP 509
@@ -1161,7 +1372,7 @@ function mp4SampleCount(b, trackId) {
  * @param {function()} show Shows the codec line when the rate is known.
  */
 function noteFpsSample(n, span, show) {
-  if (!(n > 0 && span > 1) || liveEngine.fps) return;
+  if (!(n > 0 && span > 0.9) || liveEngine.fps) return;
   const fs = liveEngine.fpsSamples;
   fs.push(n / span);
   if (span >= 6)
@@ -1201,6 +1412,10 @@ function shakaOnSegment(player, e) {
   }
   liveEngine.appendSpan += span;
   liveEngine.segments++;
+  if (_tsStream && liveEngine.segments === 3)
+    player.configure('streaming.rebufferingGoal', SHAKA_REBUFFER_SECS);
+  if (liveEngine.segments <= 3 || liveEngine.segments % 30 === 0)
+    noteShakaSpeed(player);
   if (liveEngine.segments >= SHAKA_NO_VIDEO_SEGMENTS &&
       shakaVideoEmpty(player)) {
     shakaNoVideo();
@@ -1238,6 +1453,10 @@ function shakaVideoEmpty(player) {
 }
 function shakaNoVideo() {
   const url = liveEngine.url, n = liveEngine.segments;
+  if (_tsStream) {
+    tsStreamFailed(url, `no video after ${n} segments`, true);
+    return;
+  }
   diagLog(`Shaka Player appended ${
       n} video segments, but the video buffer is empty → native pipeline`);
   noteStreamFail('Shaka Player', `no video after ${n} segments`, '');
@@ -1527,6 +1746,12 @@ function liveBehindSecs() {
 function liveGoLive() {
   if (!liveEngineActive()) return;
   _clearSteps();  // a waiting step must not move the playhead back
+  if (_tsStream && _tsStream.full) {
+    // The download stopped in a long pause: load the channel again
+    videoPlayer.play().catch(() => {});
+    reloadStream(false, 'go to live');
+    return;
+  }
   try {
     if (liveEngine.shaka)
       liveEngine.shaka.goToLive();
@@ -1896,6 +2121,7 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       _shakaHiddenAt = Date.now();
       shakaHoldRequests();
+      if (_tsStream) _tsStream.hide();
       return;
     }
     const away = _shakaHiddenAt ? Date.now() - _shakaHiddenAt : 0;
@@ -1906,6 +2132,8 @@ document.addEventListener('visibilitychange', () => {
     // the live edge
     if (!catchup && shakaAwayTooLong(away))
       reloadStream(false, 'return from background');
+    else if (_tsStream)
+      _tsStream.show();
     return;
   }
   if (!document.hidden && liveEngine.resumeUrl && vodMode === 'live' &&

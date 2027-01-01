@@ -1,0 +1,154 @@
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push stops the tests of the previous commit
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: test
+
+env:
+  # Runs a command, then tells its result in annotations and in the summary of
+  # the run. You can read these without the log. GitHub shows a maximum of 10
+  # errors for each step, and a maximum of 4096 characters for each message.
+  # Thus, many failed checks go together into 8 messages.
+  # Usage: node -e "$RUN_JS" "<title>" <command> <arguments>
+  RUN_JS: |
+    const [title, cmd, ...args] = process.argv.slice(1);
+    const esc = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D')
+                           .replace(/\n/g, '%0A');
+    const escTitle = (s) => esc(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+    const note = (kind, head, text) =>
+        console.log(`::${kind} title=${escTitle(head)}::${esc(text)}`);
+    const cut = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+    const start = Date.now();
+    let out = '';
+    const child = require('child_process').spawn(
+        cmd, args, {stdio: ['ignore', 'pipe', 'pipe']});
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8').on('data', (d) => {
+        out += d;
+        process.stdout.write(d);
+      });
+    }
+    child.on('error', (e) => out += `\n${e.message}\n`);
+    child.on('close', (code, signal) => {
+      const lines = out.trimEnd().split('\n');
+      // A line starts with the time when E2E_TIMES is set. The unit tests
+      // write the message of a failure on the next lines, with an indent.
+      const mark = (words) => new RegExp(`^\\s*([\\d.]+s\\s+)?(${words})\\s+`);
+      const pass = mark('PASS|ok'), fail = mark('FAIL');
+      const passed = lines.filter((l) => pass.test(l)).length;
+      const failed = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (!fail.test(lines[i])) continue;
+        let text = lines[i].replace(fail, '');
+        while (/^ {6}/.test(lines[i + 1] || '') && !pass.test(lines[i + 1]))
+          text += '\n' + lines[++i];
+        failed.push(text);
+      }
+      if (out && !out.endsWith('\n')) console.log();
+      const groups = Math.min(failed.length, 8);
+      for (let g = 0; g < groups; g++) {
+        const part =
+            failed.filter((_, i) => Math.floor(i * groups / failed.length) === g);
+        const size = Math.floor(3900 / part.length) - 1;
+        note(
+            'error',
+            part.length === 1 ?
+                `${title}: ${cut(part[0].split(/\n|  — /)[0], 90)}` :
+                `${title}: ${part.length} failed checks`,
+            part.map((t) => cut(t, size)).join('\n'));
+      }
+      // No count at the end of the output: the command stopped before its end
+      if (code !== 0 && !/^\d+\/\d+ passed/m.test(out)) {
+        const why = code === 124 ? 'the time limit' :
+                                   `exit code ${code === null ? signal : code}`;
+        note(
+            'error', `${title}: stopped with ${why}`,
+            lines.slice(-20).map((l) => cut(l, 190)).join('\n') ||
+                'no output');
+      }
+      const secs = Math.round((Date.now() - start) / 1000);
+      const browser = (out.match(/^Browser: (.*)$/m) || [])[1];
+      const result = [
+        passed + failed.length ? `${passed} checks passed` : '',
+        failed.length ? `${failed.length} checks failed` : '',
+        code === 0 ? 'OK' : 'FAILED', `${secs} s`, browser
+      ].filter(Boolean).join(', ');
+      note('notice', title, result);
+      if (process.env.GITHUB_STEP_SUMMARY) {
+        // The maximum of a summary is 1 MB
+        require('fs').appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            `### ${title}: ${result}\n\n~~~~~text\n${
+                lines.join('\n').slice(-300000)}\n~~~~~\n\n`);
+      }
+      process.exitCode = code === null ? 1 : code;
+    });
+
+jobs:
+  # A pull request from a branch of this repository already has the tests of
+  # the push. Only a pull request from a fork needs its own tests.
+  unit:
+    name: Unit tests
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+      - name: Unit tests
+        run: node -e "$RUN_JS" "Unit tests" timeout -k 10 300 node unit/run.js
+      - name: Install the packages
+        if: ${{ !cancelled() }}
+        run: node -e "$RUN_JS" "npm ci" npm ci --no-audit --no-fund
+      - name: Load order
+        if: ${{ !cancelled() }}
+        run: node -e "$RUN_JS" "Load order" node load_order.js
+
+  browser:
+    name: End-to-end tests
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest  # has Google Chrome, with H.264 and AAC
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+      - name: Install the packages
+        run: node -e "$RUN_JS" "npm ci" npm ci --no-audit --no-fund
+      - name: Start the mock server
+        run: |
+          python3 mock_server.py 3000 > "$RUNNER_TEMP/mock.log" 2>&1 &
+          node -e "$RUN_JS" "Mock server" bash -c '
+            curl -sSf -o /dev/null --retry 30 --retry-delay 1 \
+                --retry-connrefused http://localhost:8765/__stats ||
+              { cat "$RUNNER_TEMP/mock.log"; exit 1; }'
+      # A run is approximately 150 s, and a maximum of 120 s before it for the
+      # next half hour (see waitForSlot in e2e.js)
+      - name: End-to-end tests
+        run: |
+          node -e "$RUN_JS" "End-to-end tests" timeout -k 10 1200 node e2e.js
