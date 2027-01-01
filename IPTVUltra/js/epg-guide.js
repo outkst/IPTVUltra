@@ -334,7 +334,9 @@ function catchupTsPlays(url) {
 function catchupTsStream(url, onFail, canWait) {
   const c = catchup, ch = channels[c.chIdx], xt = _xt;
   catchupStopSeek(c);
-  c.moveTo = c.seekTo || 0;
+  c.seekTo = Math.max(0, (c.seekTo || 0) - c.lead);
+  c.lead = 0;
+  c.moveTo = c.seekTo;
   const prog = Object.assign({shift: c.shift}, c.prog);
   return new TsArchiveStream(
       url, pos => _xt === xt ? catchupPart(ch, prog, pos) : {url, from: 0},
@@ -375,8 +377,8 @@ function catchupHlsFailed(url, hlsWorks = false) {
   const c = catchup;
   if (isHlsUrl(url)) {
     if (!hlsWorks) _catchupHlsFailed = true;
-    // The position of the .ts archive counts from the program start
-    if (hlsWorks) c.seekTo = Math.max(0, c.seekTo - catchupLead(c));
+    // Shaka Player counted the position from the full minute
+    if (hlsWorks) c.lead = catchupLead(c);
     c.url = url.replace(/\.m3u8$/, '.ts');
     diagLog(
         hlsWorks ?
@@ -386,7 +388,11 @@ function catchupHlsFailed(url, hlsWorks = false) {
     return;
   }
   catchupStopSeek(c);
-  if (c.seekTo) c.seekTo += catchupLead(c);
+  // The native pipeline counts the position from the full minute
+  if (!c.lead) {
+    c.lead = catchupLead(c);
+    if (c.seekTo) c.seekTo += c.lead;
+  }
   umsNoteCurrentId();
   setNativeSrc(c.url);
   liveUmsRefresh();
@@ -475,7 +481,8 @@ function catchupSeek(pos) {
   clearTimeout(c.timer);
   pos = Math.max(0, Math.min(c.dur - 1, pos));
   const t = pos - s.base, now = videoPlayer.currentTime || 0;
-  if (c.moveTo < 0) {
+  // Also while the app waits for media that comes soon (catchupWait)
+  if (c.moveTo < 0 || (!c.waits && s.started)) {
     const b = videoPlayer.buffered;
     let have = false, from = 0;
     for (let i = 0; i < b.length && !have; i++) {
@@ -499,13 +506,18 @@ function catchupSeek(pos) {
   }
   c.moveTo = pos;
   c.waits = true;
-  c.timer = setTimeout(() => {
+  const load = () => {
     if (catchup !== c || vodPlay.active || vodMode !== 'live') return;
+    if (document.hidden) {
+      c.timer = setTimeout(load, 1000);
+      return;
+    }
     c.seekTo = pos;
     stopStallWatchdog();
     catchupLoad(c);
     startStallWatchdog();
-  }, CATCHUP_SEEK_WAIT_MS);
+  };
+  c.timer = setTimeout(load, CATCHUP_SEEK_WAIT_MS);
 }
 // Server timezone is needed for timeshift start times; cached loads skip the
 // auth call, so fetch it lazily
@@ -656,6 +668,7 @@ function startCatchup(chIdx, prog, startAt) {
     seekTo: startAt > 0 ? startAt : 0,
     moveTo: -1,  // the position of a seek that waits for its media, or -1
     timer: 0,
+    lead: 0,      // the media before the program that seekTo includes (s)
     waits: false  // true while the seek can still change
   };
   videoPlayer.pause();
@@ -663,12 +676,10 @@ function startCatchup(chIdx, prog, startAt) {
   if (loadLiveSource(catchup.url)) {
     umsRelease(liveUms);
     liveUms = null;
-    // Shaka Player gets the position with its load
-    if (liveEngine.hls) catchupSeekOnLoad(catchup);
-  } else {
+  } else
     liveUmsRefresh();
-    catchupSeekOnLoad(catchup);
-  }
+  // Shaka Player gets the position with its load
+  if (!liveEngine.shaka) catchupSeekOnLoad(catchup);
 
   videoPlayer.play().catch(() => {});
   startStallWatchdog();

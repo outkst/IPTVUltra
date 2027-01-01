@@ -1185,7 +1185,9 @@ function onShakaError(url, err) {
     diagLog(`Catch-up: ${shakaCodeName(err.code)}, opens the archive again`);
     catchup.reopenAt = Date.now();
     catchupKeepPosition(url);
+    const paused = videoPlayer.paused;
     catchupLoad(catchup);
+    if (paused) videoPlayer.pause();
     return;
   }
   // A codec that the TV cannot play as MSE is the same in the HLS segments:
@@ -1307,7 +1309,8 @@ function tsStreamFailed(url, reason, refused) {
       tsProviderCount(url, 'failed');
   }
   if (tsOnly) {
-    if (stream.raw && stream.bytes) _tsHandOverAt = Date.now();
+    if (stream.raw && (stream.bytes || (!refused && /^HTTP 4/.test(reason))))
+      _tsHandOverAt = Date.now();
     liveEngineDestroy();
     liveHandToNative(url);
     return;

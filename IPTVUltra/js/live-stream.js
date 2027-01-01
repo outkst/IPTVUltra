@@ -200,6 +200,20 @@ function tsForgetFailures() {
 let _tsStreams = 0;    // the number of the last stream
 let _tsStream = null;  // the stream that plays
 
+/**
+ * Tells if 2 segments are the same media. A relay can start each connection
+ * with the same clock, thus the start time is not sufficient.
+ * @param {!Object} a
+ * @param {!Object} b
+ * @return {boolean}
+ */
+function tsSameData(a, b) {
+  if (a.start !== b.start || a.data.length !== b.data.length) return false;
+  for (let i = 0; i < a.data.length; i += 61)
+    if (a.data[i] !== b.data[i]) return false;
+  return true;
+}
+
 /** The continuous stream of 1 channel, as a live playlist. */
 class TsLiveStream {
   /**
@@ -251,8 +265,8 @@ class TsLiveStream {
     this._goodFrom = 0;
     this._startTimer = 0;
     this._tick = 0;
-    this._held = null;  // {promise, release} while the download waits
-    this._first = -1;   // the DTS of the first segment (s)
+    this._held = null;   // {promise, release} while the download waits
+    this._first = null;  // the first segment of a .ts channel
     this._newConnection = false;
   }
 
@@ -427,7 +441,8 @@ class TsLiveStream {
           this._tries = 0;
         this._answer();
         // No segment: the key frames are far apart, and this does not change
-        if (this.raw && !this._seq && cutter.mediaSecs > TS_LONG_GOP_SECS) {
+        if (this.raw && !this._seq && cutter.mediaSecs > TS_LONG_GOP_SECS &&
+            performance.now() - this._firstByteAt > TS_NO_DATA_MS) {
           this._fail('the key frames are far apart', true);
           return;
         }
@@ -478,11 +493,14 @@ class TsLiveStream {
       return;
     }
     // Before the first picture, and when the buffer is almost empty, HLS is
-    // faster than many new tries
-    if (this._tries >= 2 && !(this._seq && this._canWait(TS_WAIT_SECS))) {
+    // faster than many new tries. A .ts channel has no HLS, and the provider
+    // can count the connection of the previous channel for some seconds.
+    const busy = this.raw && refused && !this._seq;
+    if (this._tries >= (busy ? 4 : 2) &&
+        !(this._seq && this._canWait(TS_WAIT_SECS))) {
       // The provider counts the connection of the previous channel longer than
       // the app can wait
-      if (!this._seq && refused && tsProvider(this.url).played)
+      if (!this._seq && refused && !this.raw && tsProvider(this.url).played)
         this._count('bad');
       this._fail(reason, false);
       return;
@@ -490,10 +508,10 @@ class TsLiveStream {
     // The first try without a wait is only for a stream that played. Then the
     // longest wait comes again and again, but not longer than the buffer.
     const n = Math.min(this._tries, TS_RETRY_MS.length - 1);
-    let wait = TS_RETRY_MS[this._seq ? n : 1];
+    let wait = TS_RETRY_MS[this._seq ? n : busy ? Math.max(1, n) : 1];
     if (this._seq && !this._canWait(wait / 1000 + TS_WAIT_SECS))
       wait = Math.min(wait, 1000);
-    this._tries = this._seq ? n + 1 : 2;
+    this._tries = this._seq || busy ? n + 1 : 2;
     diagLog(`Continuous stream: ${reason}, connects again`);
     this._retryTimer = setTimeout(() => this._connect(), wait);
   }
@@ -581,8 +599,8 @@ class TsLiveStream {
     if (this._isOld(s, gap, age, fast)) return;
     if (this.raw) {
       // A file with no length: a new connection starts at its first frame
-      if (!this._seq) this._first = s.start;
-      if (this._newConnection && this._seq && s.start === this._first) {
+      if (!this._seq) this._first = s;
+      if (this._newConnection && this._seq && tsSameData(s, this._first)) {
         this._fail('a file, not a live stream', true);
         return;
       }
@@ -881,6 +899,7 @@ class TsArchiveStream extends TsLiveStream {
     const a = this._at(this._seq ? this.end : this._target);
     this._from = this._next = a.from;
     this._joined = this._reopen = false;
+    this._before = [];
     return a.url;
   }
 
@@ -938,9 +957,16 @@ class TsArchiveStream extends TsLiveStream {
       this._limit(this._segments.reduce((n, s) => n + s.data.length, 0));
   }
 
+  /** @return {boolean} True after the start of Shaka Player. */
+  get started() {
+    return this._loaded;
+  }
+
   /** Tells that Shaka Player started: old segments can go away. */
   loaded() {
     this._loaded = true;
+    // Only the segment for the codecs went out. Shaka Player gets it again.
+    for (const s of this._segments) s.sent = false;
     this._trim();
   }
 
@@ -956,7 +982,8 @@ class TsArchiveStream extends TsLiveStream {
     const near = (secs > 0 && this._from + secs >= last) ||
         (this._seq > 0 && this.end >= last);
     // The archive stops before the target. A new connection gives the same.
-    const short = closed && !this._seq && secs > 0 && ++this._shorts > 1;
+    const short =
+        closed && !this._seq && secs > 0 && ++this._shorts >= TS_ARCHIVE_TRIES;
     if (!near && !short) return false;
     cutter.flush();
     if (this._abort !== abort) return true;
@@ -980,8 +1007,11 @@ class TsArchiveStream extends TsLiveStream {
     if (this._endHere(true)) return true;
     if (this._seq === firstSeq) {
       // The archive has no more media: 2 connections sent only old media
-      if (!firstSeq || !cutter.mediaSecs || ++this._same < 2) return false;
-      this._finish();
+      if (!firstSeq || !cutter.mediaSecs) return false;
+      if (++this._same < 2)
+        this._lost('the provider closed the stream');
+      else
+        this._finish();
       return true;
     }
     this._disconnect();
