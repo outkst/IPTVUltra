@@ -33,6 +33,7 @@ and it shows a program guide (EPG).
   to its newest part, the picture waits until the archive continues.
   Some `.ts` channels can only play on the player of the TV. On these channels,
   the archive starts at a full minute, so each step goes to a full minute.
+  The first rewind goes 1 to 2 minutes back.
 - **Player.** The banner of the player shows the channel number, the current
   program, the next program, and the video format (codec, resolution, and
   frame rate). In the player, you can also select the subtitle track and the

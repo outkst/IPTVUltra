@@ -54,7 +54,7 @@ async function waitForSlot() {
 
 // Rewind into the archive: Left in the live player of an archive channel
 // continues in the archive. The suite has the buffer Off (the <video> element
-// without hls.js), so the archive starts 30 s behind live. The mock clip is
+// without hls.js), so the archive starts 70 s behind live. The mock clip is
 // only some seconds long, so a seek into the archive ends it immediately, and
 // the app goes back to live. Thus, the test records the call of startCatchup
 // and examines that record. The live player must show channel 50 (3-day
@@ -92,9 +92,9 @@ async function rewindIntoArchiveTests(page) {
     return a;
   });
   // A hold moves the virtual position further back than a short press
-  const isArchive = (a, maxMs = 32000) => !!a && a.player &&
+  const isArchive = (a, maxMs = 72000) => !!a && a.player &&
       Math.abs(a.stop - a.at) < 2000 &&
-      a.at - (a.start + a.startAt * 1000) >= 29000 &&
+      a.at - (a.start + a.startAt * 1000) >= 69000 &&
       a.at - (a.start + a.startAt * 1000) < maxMs &&
       /\/timeshift\/user\/pass\/\d+\/[\d:-]+\/50\.ts$/.test(a.url);
   await sleep(300);
@@ -102,7 +102,7 @@ async function rewindIntoArchiveTests(page) {
   await sleep(100);
   const ra1 = await archiveCall();
   check(
-      'a short press of Left in the live player of an archive channel continues in the archive, 30 s behind live',
+      'a short press of Left in the live player of an archive channel continues in the archive, 70 s behind live',
       isArchive(ra1), JSON.stringify(ra1));
   await page.evaluate(() => catchupBackToLive());
   await sleep(300);
@@ -111,7 +111,7 @@ async function rewindIntoArchiveTests(page) {
   const ra2 = await archiveCall();
   check(
       'a hold of Left in the live player of an archive channel also continues in the archive',
-      isArchive(ra2, 40000), JSON.stringify(ra2));
+      isArchive(ra2, 80000), JSON.stringify(ra2));
   await page.evaluate(() => catchupBackToLive());
   await sleep(300);
   // During the load of hls.js, no engine is active, but Left does not start

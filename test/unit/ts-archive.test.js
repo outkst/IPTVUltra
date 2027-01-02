@@ -1039,6 +1039,119 @@ test(
       assert.strictEqual(app.run('_reloadAttempts'), 0);
     });
 
+/**
+ * The native pipeline with an archive that is `lag` s behind live: a
+ * connection gives the media that the archive had when it opened. Then the
+ * video stops with no event.
+ */
+async function lagged(lag, stop = Infinity) {
+  const app = await rewind({hls: true});
+  app.run('_hlsBroken.add(channels[0].url)');
+  const v = app.video, now = () => app.run('Date.now()');
+  const src = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(v), 'src');
+  let start = 0, end = 0, ready = 0;
+  app.opens = [];  // how long before live each connection starts (s)
+  app.worst = 0;   // the longest time with no movement and no notice (s)
+  app.repeat = 0;  // the repeated media (s)
+  let still = 0, far = 0;
+  Object.defineProperty(v, 'src', {
+    get() {
+      return src.get.call(this);
+    },
+    set(url) {
+      src.set.call(this, url);
+      const m = url.match(/(\d{4}-\d\d-\d\d):(\d\d)-(\d\d)\//);
+      start = m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`) : 0;
+      end = m ? (Math.min(now() - lag * 1000, stop) - start) / 1000 : 1e9;
+      ready = now() + 2000;
+      v.readyState = v.currentTime = 0;
+      app.opens.push(m ? Math.round((now() - start) / 1000) : 'live');
+    }
+  });
+  app.play = async secs => {
+    for (let i = 0; i < secs * 2; i++) {
+      await app.tick(500);
+      if (now() >= ready && !v.readyState) {
+        v.readyState = 4;
+        v.dispatchEvent({type: 'loadedmetadata'});
+        v.dispatchEvent({type: 'playing'});
+      }
+      const moves = v.readyState === 4 && !v.paused && v.currentTime < end;
+      if (moves) {
+        v.currentTime += 0.5;
+        const at = start + v.currentTime * 1000;
+        if (start && at <= far) app.repeat += 0.5;
+        if (start) far = Math.max(far, at);
+        v.dispatchEvent({type: 'timeupdate'});
+      }
+      const shown = !app.els.liveNotice.classList.contains('hidden');
+      still = moves || shown || v.paused ? 0 : still + 0.5;
+      app.worst = Math.max(app.worst, still);
+    }
+  };
+  return app;
+}
+
+test(
+    'a native rewind near live stops with a notice, not a frozen picture',
+    async () => {
+      for (const second of [1, 5, 35, 50]) {
+        const app = await lagged(52);
+        await app.tick(second * 1000);
+        app.opens.length = 0;
+        app.run('enterLivePlayer(); playerStep(-1)');
+        await app.play(1200);
+        // The first minute is in the archive, and it is not the newest
+        assert.ok(app.opens[0] >= 70 && app.opens[0] <= 130, app.opens[0]);
+        assert.ok(app.worst <= 8, app.worst);
+        // Then the connections come each 3 minutes, and no media repeats
+        const repeat = app.repeat;
+        await app.play(1200);
+        assert.strictEqual(app.repeat, repeat);
+        assert.ok(app.opens.length <= 18, app.opens.join());
+        assert.ok(app.run('!!catchup'));
+      }
+    });
+
+test('a native rewind goes to live when the recording stops', async () => {
+  const app = await lagged(52, NOW + 120000);
+  await app.tick(35000);
+  app.run('enterLivePlayer(); playerStep(-1)');
+  await app.play(900);
+  assert.strictEqual(app.opens[app.opens.length - 1], 'live');
+  assert.strictEqual(app.run('catchup'), null);
+});
+
+test('steps and pause during the wait of a native rewind', async () => {
+  const app = await lagged(52);
+  await app.tick(11000);
+  app.run('enterLivePlayer(); playerStep(-1)');
+  await app.play(35);
+  assert.strictEqual(app.run('catchup.growing'), true);
+  // Right: the archive has no later minute, so the wait continues
+  const n = app.opens.length;
+  app.run('playerStep(1)');
+  await app.play(1);
+  assert.strictEqual(app.opens.length, n);
+  assert.strictEqual(app.run('catchup.growing'), true);
+  app.run('toggleLivePause()');
+  await app.play(60);
+  assert.strictEqual(app.opens.length, n);
+  assert.strictEqual(app.video.paused, true);
+  app.run('toggleLivePause()');
+  await app.play(90);
+  assert.ok(app.opens.length > n);
+  assert.strictEqual(app.video.paused, false);
+  // The program from the guide opens the archive again at a full minute
+  const guide = await lagged(52);
+  guide.run(`startCatchup(0, {start: Date.now() - 600000,
+    stop: Date.now() + 1200000, title: 'G'}, 0)`);
+  await guide.play(1300);
+  assert.strictEqual(guide.repeat, 0);
+  assert.ok(guide.worst <= 3, guide.worst);
+  assert.ok(guide.opens.length >= 2);
+});
+
 test('a rewind continues as HLS and on the native pipeline', async () => {
   const hls = await rewind({hls: true});
   await hls.to(40);

@@ -6,6 +6,7 @@
 // A frozen picture (the playhead does not move, readyState 3 or 4) gets this
 // number of times the checks of a stall before a reload.
 const STALL_FROZEN_FACTOR = 2;
+const STALL_END_CHECKS = 3;  // at the end of a recording
 // After this time of good playback, the versions that failed before get a new
 // try when the stream stops. A shorter time could change between 2 bad
 // versions without end.
@@ -51,11 +52,14 @@ function startStallWatchdog() {
         (!!liveEngine.shaka && liveEngine.shaka.isBuffering());
     // A playhead that does not move with data (readyState 3 or 4) is a frozen
     // picture. It is not good playback, but it gets more time than a stall.
-    const limit = waits ? STALL_THRESHOLD_CHECKS :
-                          STALL_FROZEN_FACTOR * STALL_THRESHOLD_CHECKS;
+    // At the end of a recording, the native pipeline stops with data.
+    const limit = waits  ? STALL_THRESHOLD_CHECKS :
+        catchupNearEnd() ? STALL_END_CHECKS :
+                           STALL_FROZEN_FACTOR * STALL_THRESHOLD_CHECKS;
     if (t === stallLastTime) {
       stallCount++;
       _stallGoodChecks = 0;
+      if (stallCount >= limit && catchupStopped()) return;
       if (stallCount >= limit && bufEnd - t < 2 && !liveEnded &&
           Date.now() - _stallBufAt < STALL_ALIVE_MS) {
         stallCount = limit - 1;  // slow, not dead: wait

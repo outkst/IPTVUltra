@@ -377,8 +377,10 @@ function catchupNativeUrl(c) {
           channels[c.chIdx], Object.assign({shift: c.shift}, c.prog), pos) :
       {url: c.url, from: 0};
   c.lead = 0;
+  c.opened = Date.now();
   c.base = part.from;
   c.seekTo = Math.max(0, part.from);
+  catchupSetNext(c);
   return part.url;
 }
 /**
@@ -530,7 +532,7 @@ const CATCHUP_SEEK_WAIT_MS = 400;
  * @param {number} pos The position (s).
  */
 function catchupSeek(pos) {
-  const c = catchup, s = catchupStream();
+  const c = catchup, s = catchupStream(), grew = c.growing;
   catchupStopGrowing(c);
   if (!catchupNoMeta()) catchupEdgePlays();
   if (c.moveTo < 0 && catchupPlayed()) c.played = true;
@@ -545,7 +547,10 @@ function catchupSeek(pos) {
   clearTimeout(c.timer);
   pos = Math.max(0, Math.min(c.dur - 1, pos));
   if (!s) {
-    if (!c.waits) c.stepFrom = catchupPos();
+    if (!c.waits) {
+      c.stepFrom = catchupPos();
+      c.grew = grew;
+    }
     c.moveTo = pos;
     c.waits = true;
     c.timer = setTimeout(() => catchupOpenAt(c, pos), CATCHUP_SEEK_WAIT_MS);
@@ -603,13 +608,20 @@ function catchupOpenAt(c, pos) {
     // back to the start of the minute that plays.
     const at = p => c.prog.start + p * 1000;
     let min = Math.floor(at(pos) / 60000) * 60000;
-    if (pos > c.stepFrom && min <= at(c.stepFrom)) min += 60000;
+    if (pos > c.stepFrom) {
+      // The archive does not have the media of the last minute
+      min = Math.min(
+          min,
+          Math.floor((Date.now() - ARCHIVE_NATIVE_BEHIND_MS) / 60000) * 60000);
+      if (min <= at(c.stepFrom)) min += 60000;
+    }
     // No full minute comes after this position, or the steps end where they
     // started
     if (min > at(c.dur - 1) || pos === c.stepFrom ||
+        min > Date.now() - ARCHIVE_NATIVE_BEHIND_MS ||
         (pos >= c.dur - 1 && c.stepFrom > pos)) {
       catchupStopSeek(c);
-      if (videoPlayer.ended)
+      if (videoPlayer.ended || c.grew)
         catchupEnded();
       else if (videoPlayer.error && !_errRetryTimer)
         reloadStream(true, 'step');
@@ -783,10 +795,10 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     bestIdx: sameCh ? (catchup ? catchup.bestIdx : _bestIdx) : -1,
     prog,
     follow,
-    opened: Date.now(),
-    played: false,   // true when a reload found that the video played
-    tries: 0,        // the times that the archive gave no new media
-    triesBefore: 0,  // the same, before this connection
+    opened: Date.now(),  // the native pipeline: the time of its last load
+    played: false,       // true when a reload found that the video played
+    tries: 0,            // the times that the archive gave no new media
+    triesBefore: 0,      // the same, before this connection
     growTimer: 0,
     growing: false,  // true while the app waits for new media of the archive
     edge: false,     // true until media came that was maybe too new
@@ -801,6 +813,8 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     timer: 0,
     base: null,   // the position where the .ts of the native pipeline starts
     stepFrom: 0,  // the position before a seek that waits
+    next: 0,      // the full minute where the native pipeline opens it again
+    grew: false,  // true when the app waited for new media before that seek
     failAt: 0,    // the position where the source stopped
     lead,         // the media before the program that seekTo includes (s)
     waits: false  // true while the seek can still change
@@ -859,6 +873,67 @@ function catchupEnded() {
   // The archive has full minutes: the position can be after the program
   const pos = catchupPos() - (catchupIsPart() ? 0 : catchupLead(c));
   if (!catchupContinues(c, pos)) catchupBackToLive();
+}
+// The archive is about 1 minute behind live (measured on the C4, 2027-01-02)
+const CATCHUP_BEHIND_MS = 2 * 60 * 1000;
+/**
+ * Tells if the native pipeline is near the end of the media that the archive
+ * had when it opened. The video then stops with no `ended` event.
+ * After a wait with no new media, the time does not count.
+ * @return {boolean}
+ */
+function catchupNearEnd() {
+  const c = catchup;
+  return !!c && c.base !== null && !c.waits && !vodPlay.active &&
+      vodMode === 'live' && !catchupNoMeta() &&
+      (c.tries > 0 ||
+       c.prog.start + catchupPos() * 1000 > c.opened - CATCHUP_BEHIND_MS);
+}
+// A shorter time between 2 connections would stop the picture too frequently
+const CATCHUP_NEXT_MS = 3 * 60 * 1000;
+/**
+ * Sets the last full minute that the archive has when the native pipeline opens
+ * it. There, a new connection continues with no stop and no repeated picture.
+ * @param {!Object} c The catch-up.
+ */
+function catchupSetNext(c) {
+  const min = Math.floor((c.opened - ARCHIVE_NATIVE_BEHIND_MS) / 60000) * 60000;
+  c.next = min - c.prog.start - c.base * 1000 >= CATCHUP_NEXT_MS &&
+          min < c.prog.stop - CATCHUP_TAIL_MS ?
+      min :
+      0;
+}
+/** Opens the archive again at that minute. */
+function catchupAtNext() {
+  const c = catchup;
+  if (!c || !c.next || c.base === null || c.waits || vodPlay.active ||
+      vodMode !== 'live' || catchupNoMeta())
+    return;
+  const pos = (c.next - c.prog.start) / 1000;
+  if (catchupPos() < pos) return;
+  c.next = 0;
+  if (catchupPos() > pos + CATCHUP_MISSING_SECS) return;
+  if (c.follow && catchupContinues(c, pos)) return;
+  c.seekTo = pos;
+  stopStallWatchdog();
+  catchupLoad(c);
+  startStallWatchdog();
+}
+videoPlayer.addEventListener('timeupdate', catchupAtNext);
+/**
+ * Does the work for a video that stopped near the end of its media.
+ * @return {boolean} False when the watchdog must load the source again.
+ */
+function catchupStopped() {
+  const c = catchup;
+  if (!catchupNearEnd()) return false;
+  // A program from the guide that played for some time: the archive has more
+  if (!c.follow &&
+      Date.now() - c.prog.start - catchupPos() * 1000 > CATCHUP_LATE_MS)
+    return false;
+  diagLog('Catch-up: the video stopped at the end of the recording');
+  catchupEnded();
+  return true;
 }
 /**
  * Continues the archive after a rewind, immediately or after a wait.
@@ -923,7 +998,23 @@ function catchupContinues(c, pos) {
   diagLog(`Catch-up: waits ${Math.round(ms / 1000)} s for the archive`);
   stopStallWatchdog();
   c.growing = true;
-  c.growTimer = setTimeout(go, ms);
+  if (c.base === null) {
+    c.growTimer = setTimeout(go, ms);
+  } else {
+    // The video of the native pipeline did not end (catchupStopped): it can
+    // continue before the wait ends
+    const from = catchupPos();
+    const tick = () => {
+      if (catchup !== c) return;
+      if (!videoPlayer.ended && catchupPos() > from + 0.5)
+        catchupEdgePlays();
+      else if (Date.now() - now < ms)
+        c.growTimer = setTimeout(tick, 1000);
+      else
+        go();
+    };
+    c.growTimer = setTimeout(tick, 1000);
+  }
   catchupWaitNotice();
   return true;
 }
@@ -971,6 +1062,13 @@ function catchupStopGrowing(c) {
  */
 function catchupPauseGrowing(pause) {
   catchup.paused = pause;
+  // The video of the native pipeline did not end: it can still continue
+  if (catchup.base !== null && !videoPlayer.ended) {
+    if (pause)
+      videoPlayer.pause();
+    else
+      videoPlayer.play().catch(() => {});
+  }
   // The pause mark has the same position as the notice
   document.getElementById('vodPaused').classList.toggle('hidden', !pause);
   if (pause)
@@ -1074,7 +1172,7 @@ function catchupBackToLive() {
 // element without hls.js), Left starts the archive
 // `ARCHIVE_NATIVE_BEHIND_MS` before the live point. In the archive, the rewind
 // stops at the start of the program.
-const ARCHIVE_NATIVE_BEHIND_MS = 30000;
+const ARCHIVE_NATIVE_BEHIND_MS = 70 * 1000;
 /**
  * Gives the clock time of a position in the live stream.
  * @param {number} t The media time (s).
@@ -1131,6 +1229,9 @@ function rewindIntoArchive(targetMs) {
   if (!ch || catchup || vodPlay.active || !channelHasCatchup(ch)) return false;
   const now = Date.now();
   if (targetMs >= now || targetMs < now - ch.archive * 86400000) return false;
+  // The native pipeline cannot play the newest media of the archive
+  if (catchupNative(ch))
+    targetMs = Math.min(targetMs, now - ARCHIVE_NATIVE_BEHIND_MS);
   const prog = archiveProgAt(ch, targetMs, now);
   if (!prog) return false;
   startCatchup(idx, prog, (targetMs - prog.start) / 1000, true);
