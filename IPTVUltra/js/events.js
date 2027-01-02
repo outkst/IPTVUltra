@@ -153,6 +153,7 @@ if (vodPlayerEl) {
     });
 }
 videoPlayer.addEventListener('timeupdate', function() {
+  catchupAtNext();
   if (!vodPlay.active) {
     // Live on hls.js (behind-live readout) and catch-up (position bar): keep
     // the banner current while it is up

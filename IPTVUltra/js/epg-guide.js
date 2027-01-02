@@ -940,7 +940,6 @@ function catchupAtNext() {
   catchupLoad(c);
   startStallWatchdog();
 }
-videoPlayer.addEventListener('timeupdate', catchupAtNext);
 /**
  * Does the work for a video that stopped near the end of its media.
  * @return {boolean} False when the watchdog must load the source again.
