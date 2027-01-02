@@ -902,9 +902,12 @@ test('a channel that Shaka Player cannot play rewinds native', async () => {
   await app.to(40);
   assert.strictEqual(app.run('loads.length'), loads);
   assert.match(app.video.src, /2026-12-31:19-00\/1\.ts$/);
+  // A step before the metadata counts
+  assert.strictEqual(app.run('catchupPos()'), 1200);
+  app.run('catchupSeek(catchupPos() - 20)');
   app.video.readyState = 1;
   app.video.dispatchEvent({type: 'loadedmetadata'});
-  assert.strictEqual(app.video.currentTime, 1200);
+  assert.strictEqual(app.video.currentTime, 1180);
   app.run('reloadStream()');
   await app.load();
   assert.strictEqual(app.run('loads.length'), loads);
@@ -956,6 +959,18 @@ test('a rewind waits for the recording, then it continues', async () => {
       Math.round(app.run('catchup.prog.start + catchupPos() * 1000') - at), 0);
   assert.strictEqual(shown(), false);
   assert.strictEqual(app.run('catchup.growing'), false);
+});
+
+test('a rewind that played shows an error, not the wait', async () => {
+  const app = await rewind();
+  app.run('settings.liveBuffer = 0');  // the native pipeline
+  await app.to(3);
+  app.video.readyState = 4;
+  assert.strictEqual(app.run('catchupTooNew()'), true);
+  app.video.dispatchEvent({type: 'playing'});
+  app.video.currentTime = app.run('catchup.seekTo') + 20;
+  assert.strictEqual(app.run('catchupTooNew()'), false);
+  assert.strictEqual(app.els.liveNotice.classList.contains('hidden'), true);
 });
 
 test('the wait for the recording stops for a seek or live', async () => {

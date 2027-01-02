@@ -219,6 +219,13 @@ function toggleLivePause() {
     videoPlayer.pause();
   document.getElementById('vodPaused')
       .classList.toggle('hidden', !videoPlayer.paused);
+  // The pause mark has the same position as the notice
+  if (catchupAtEdge()) {
+    if (videoPlayer.paused)
+      hideLiveNotice();
+    else
+      catchupWaitNotice();
+  }
   showVodOsd();
 }
 

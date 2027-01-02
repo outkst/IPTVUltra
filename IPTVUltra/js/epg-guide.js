@@ -449,6 +449,14 @@ function catchupKeepPosition(url) {
   if (catchup.moveTo >= 0 || plays) catchup.seekTo = catchupPos();
 }
 /**
+ * Tells if the native pipeline still loads the catch-up. The position is then
+ * seekTo: the video goes there when its metadata comes (catchupSeekOnLoad).
+ * @return {boolean}
+ */
+function catchupNoMeta() {
+  return !liveEngineActive() && videoPlayer.readyState < 1;
+}
+/**
  * Tells if the catch-up played from its start position. Shaka Player has the
  * start position before the picture.
  * @return {boolean}
@@ -464,6 +472,7 @@ function catchupPlayed() {
 function catchupPos() {
   // A seek that waits for its media
   if (catchup.moveTo >= 0) return catchup.moveTo;
+  if (catchupNoMeta()) return catchup.seekTo;
   const s = catchupStream(), t = videoPlayer.currentTime || 0;
   return s ? Math.max(0, s.base + t) : t;
 }
@@ -509,11 +518,12 @@ const CATCHUP_SEEK_WAIT_MS = 400;
 function catchupSeek(pos) {
   const c = catchup, s = catchupStream();
   catchupStopGrowing(c);
-  catchupEdgePlays();
+  if (!catchupNoMeta()) catchupEdgePlays();
   if (c.moveTo < 0 && catchupPlayed()) c.played = true;
   // catchupEnded: the media from the earliest position counts as played
   c.from = Math.min(c.from, Math.max(0, pos - (s ? 0 : catchupLead(c))));
   if (!s) {
+    if (catchupNoMeta()) c.seekTo = pos;
     videoPlayer.currentTime = pos;
     return;
   }
@@ -862,6 +872,8 @@ function catchupAtEdge() {
 }
 /** Removes the notice when the new media of the archive plays. */
 function catchupEdgePlays() {
+  // The source of a wait can still give its picture after a long load
+  if (catchup && catchup.growing) catchupStopGrowing(catchup);
   if (!catchupAtEdge()) return;
   catchup.edge = false;
   hideLiveNotice();
@@ -901,7 +913,8 @@ function catchupPauseGrowing(pause) {
  */
 function catchupTooNew() {
   const c = catchup;
-  if (!c || !c.follow || c.played || vodPlay.active || vodMode !== 'live' ||
+  if (!c || !c.follow || c.played || catchupPlayed() || vodPlay.active ||
+      vodMode !== 'live' ||
       Date.now() - c.prog.start - (c.seekTo - c.lead) * 1000 > CATCHUP_LATE_MS)
     return false;
   c.edge = true;

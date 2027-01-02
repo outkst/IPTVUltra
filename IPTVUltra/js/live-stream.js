@@ -1147,9 +1147,10 @@ class TsArchiveStream extends TsLiveStream {
         0;
     if (this._small < 2) return 0;
     if (this._canWait(2 * TS_WAIT_SECS)) return 5000;
-    return this._small >= TS_ARCHIVE_SMALL_MAX && catchup && catchup.follow ?
-        -1 :
-        1000;
+    const c = catchup;
+    const newest = !!c && c.follow &&
+        Date.now() - c.prog.start - this.end * 1000 < CATCHUP_LATE_MS;
+    return newest && this._small >= TS_ARCHIVE_SMALL_MAX ? -1 : 1000;
   }
 
   _lost(reason, refused = false) {
