@@ -584,6 +584,10 @@ document.addEventListener('keydown', (e) => {
   // A held CH+ or CH- changes the channel 1 time: each change opens a provider
   // stream, and the provider counts the previous one for approximately 15 s
   if (e.repeat) return;
+  if (kc < 427 && catchup && catchup.growing && !vodPlay.active) {
+    catchupPauseGrowing(kc === 19);
+    return;
+  }
   if (kc === 415) {
     // The Up Next card: the episode ended, and play() starts it again from 0.
     // Thus, Play starts the next episode.

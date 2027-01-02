@@ -914,17 +914,103 @@ test('a rewind continues as HLS and on the native pipeline', async () => {
   assert.strictEqual(native.video.currentTime, 3600);
 });
 
-test('a rewind goes to live when the archive has no more media', async () => {
+test('a rewind waits for the recording, then it continues', async () => {
   const app = await rewind();
-  await app.to(40);
-  await app.media(app.last(), 0, 20);
-  await app.end(4);  // the archive is 40 min behind
-  assert.strictEqual(app.run('catchup'), null);
-  // Near the live point
   await app.to(1);
   await app.media(app.last(), 0, 20);
-  await app.end(50);
+  const n = app.server.requests.length;
+  app.run('_tsStream._finish()');
+  await app.end(20);  // the archive is 40 s behind live
+  const at = app.run('catchup.prog.start + catchupPos() * 1000');
+  const shown = () => !app.els.liveNotice.classList.contains('hidden');
+  assert.strictEqual(app.run('catchup.growing'), true);
+  assert.strictEqual(shown(), true);
+  await app.tick(30000);
+  assert.strictEqual(app.server.requests.length, n);  // no connection
+  // Pause during the wait, and then Play
+  app.run('toggleLivePause()');
+  await app.tick(60000);
+  assert.strictEqual(app.server.requests.length, n);
+  app.run('toggleLivePause()');
+  await app.tick(1000);
+  await app.load();
+  assert.strictEqual(app.server.requests.length, n + 1);
+  assert.strictEqual(
+      Math.round(app.run('catchup.prog.start + catchupPos() * 1000') - at), 0);
+  assert.strictEqual(shown(), false);
+  assert.strictEqual(app.run('catchup.growing'), false);
+});
+
+test('the wait for the recording stops for a seek or live', async () => {
+  for (const act
+           of ['catchupSeek(catchupPos() - 5)', 'catchupBackToLive()',
+               'selectChannel(1)', 'goToHomeScreen()']) {
+    const app = await rewind();
+    await app.to(1);
+    await app.media(app.last(), 0, 20);
+    app.run('_tsStream._finish()');
+    await app.end(20);
+    assert.strictEqual(app.run('catchup.growing'), true);
+    const c = app.run('catchup');
+    app.run(act);
+    await app.load();
+    app.run('stopStallWatchdog()');
+    const n = app.server.requests.length;
+    assert.strictEqual(
+        app.els.liveNotice.classList.contains('hidden'), true, act);
+    const same = app.run('catchup') === c;
+    assert.strictEqual(same, /Seek/.test(act), act);
+    app.video.pause();
+    await app.tick(61000);
+    assert.ok(!same || !c.growing, act);
+    assert.strictEqual(
+        app.server.requests.slice(n)
+            .filter((r) => /timeshift/.test(r.url))
+            .length,
+        0, act);
+  }
+});
+
+test('a rewind goes to live when the recording does not grow', async () => {
+  const app = await rewind();
+  app.run('settings.liveBuffer = 0');  // the native pipeline
+  await app.to(3);
+  const from = app.run('catchup.seekTo');
+  app.video.currentTime = from + 20;
+  const t = app.run('Date.now()');
+  for (let i = 0; i < 8 && app.run('catchup'); i++) {
+    await app.end(0);
+    await app.tick(61000);
+    await app.load();
+    app.run('stopStallWatchdog()');
+    if (app.run('catchup'))
+      app.video.currentTime = app.run('catchup.seekTo');  // no new media
+  }
   assert.strictEqual(app.run('catchup'), null);
+  const min = (app.run('Date.now()') - t) / 60000;
+  assert.ok(min > 3 && min < 7, String(min));
+});
+
+test('a rewind that is too new for the recording waits', async () => {
+  const app = await rewind({hls: true});
+  await app.to(1);
+  app.video.paused = false;
+  app.video.readyState = 1;
+  app.video.currentTime = app.run('catchup.seekTo');  // no picture comes
+  app.run('startStallWatchdog()');
+  const at = app.run('catchup.prog.start + catchup.seekTo * 1000');
+  for (let i = 0; i < 40 && !app.run('catchup.growing'); i++)
+    await app.tick(1000);
+  assert.strictEqual(app.run('catchup.growing'), true);
+  // Keys during the wait do not count as tries
+  app.run('onVodEnded(); onVodEnded()');
+  assert.strictEqual(app.run('catchup.tries'), 1);
+  await app.tick(60000);
+  await app.load();
+  assert.strictEqual(app.run('catchup.triesBefore'), 1);
+  assert.strictEqual(
+      Math.round(app.run('catchup.prog.start + catchup.seekTo * 1000') - at),
+      0);
 });
 
 test('a program from the guide goes to live at its end', async () => {
@@ -986,7 +1072,7 @@ test('a rewind that gets no media goes to live', async () => {
       await app.to(40);
     else
       app.run(`startCatchup(0, epgData.get('a')[0]); stopStallWatchdog()`);
-    for (let i = 0; i < 12 && app.run('catchup'); i++) {
+    for (let i = 0; i < 40 && app.run('catchup'); i++) {
       app.video.error = {code: 4};
       app.video.dispatchEvent({type: 'error'});
       await app.tick(21000);

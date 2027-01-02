@@ -68,7 +68,10 @@ function startStallWatchdog() {
                 limit * STALL_CHECK_INTERVAL_MS / 1000} s (readyState ${
                 videoPlayer.readyState}, t=${t.toFixed(1)} s)`,
             '');
-        if (_reloadAttempts >= MAX_AUTO_RELOADS) {
+        // A rewind with no picture: its position can be too new for the archive
+        const max =
+            catchup && catchup.follow && !catchup.played ? 1 : MAX_AUTO_RELOADS;
+        if (_reloadAttempts >= max) {
           // Budget exhausted: try another source of the same channel, else stop
           // hammering it and tell the user
           stopStallWatchdog();
@@ -207,6 +210,10 @@ function exitLivePlayer() {
 }
 function toggleLivePause() {
   player.zapOsd = false;
+  if (catchup && catchup.growing) {
+    catchupPauseGrowing(!catchup.paused);
+    return;
+  }
   if (videoPlayer.paused)
     videoPlayer.play().catch(() => {});
   else

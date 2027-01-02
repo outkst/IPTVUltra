@@ -435,7 +435,8 @@ function catchupSeekOnLoad(c) {
 function catchupKeepPosition(url) {
   if (!catchup || catchup.url !== url) return;
   const plays = videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0;
-  if (plays) catchup.played = true;
+  // Shaka Player has the start position before the picture
+  if (plays && catchupPos() > catchup.seekTo + 1) catchup.played = true;
   if (catchup.moveTo >= 0 || plays) catchup.seekTo = catchupPos();
 }
 /**
@@ -490,6 +491,7 @@ const CATCHUP_SEEK_WAIT_MS = 400;
  */
 function catchupSeek(pos) {
   const c = catchup, s = catchupStream();
+  catchupStopGrowing(c);
   // catchupEnded: the media from the earliest position counts as played
   c.from = Math.min(c.from, Math.max(0, pos - (s ? 0 : catchupLead(c))));
   if (!s) {
@@ -688,7 +690,12 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     prog,
     follow,
     opened: Date.now(),
-    played: false,  // true when a reload found that the video played
+    played: false,   // true when a reload found that the video played
+    tries: 0,        // the times that the archive gave no new media
+    triesBefore: 0,  // the same, before this connection
+    growTimer: 0,
+    growing: false,  // true while the app waits for new media of the archive
+    paused: false,   // true when you pause during that wait
     from: startAt > 0 ? startAt : 0,
     url: catchupUrl(ch, prog),
     shift: prog.start - epgUnshiftTime(prog.start),
@@ -699,6 +706,7 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     lead,         // the media before the program that seekTo includes (s)
     waits: false  // true while the seek can still change
   };
+  hideLiveNotice();
   videoPlayer.pause();
   umsNoteCurrentId();
   if (loadLiveSource(catchup.url)) {
@@ -730,47 +738,121 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
 }
 // After a rewind, the archive continues when its stream ends, and only "Back to
 // live" goes to the live stream. The stream of a program that is on has an end:
-// the time when the archive started. Near the live point, and when the archive
-// has no more media, the live stream starts.
-const CATCHUP_FOLLOW_MS = 60 * 1000;
+// the time when the archive started. An archive is some time behind live. When
+// the picture gets to its newest media, the last picture stays until the
+// archive has more media. If no media comes after some tries, the live stream
+// starts.
+const CATCHUP_TAIL_MS = 60 * 1000;
 const CATCHUP_MIN_SECS = 10;
+const CATCHUP_MISSING_SECS = 3;
+// The time for the archive to grow. The next part has the same length.
+const CATCHUP_GROW_MS = 60 * 1000;
+// An archive that was opened soon after the program gets its last media later
 const CATCHUP_LATE_MS = 6 * 60 * 1000;
-const CATCHUP_MISSING_MS = 3 * 1000;
+const CATCHUP_RECENT_MS = 15 * 60 * 1000;
+const CATCHUP_TRIES = 4;
+const CATCHUP_TAIL_TRIES = 2;  // for less than half of a minute
 /** Does the work for the end of a catch-up. */
 function catchupEnded() {
-  const c = catchup, p = c.prog, ch = channels[c.chIdx];
-  const s = catchupStream();
+  const c = catchup, s = catchupStream();
   // The archive has full minutes: the position can be after the program
   const pos = catchupPos() - (s ? 0 : catchupLead(c));
-  let at = p.start + pos * 1000;
-  const played = pos - c.from >= CATCHUP_MIN_SECS;
-  // The last seconds of a program can be missing in the archive. But an archive
-  // that was opened soon after the program gets them later.
-  const later = played && c.opened - p.stop < CATCHUP_LATE_MS &&
-      p.stop - at > CATCHUP_MISSING_MS;
-  if (!p.cut && !later && at > p.stop - CATCHUP_FOLLOW_MS)
-    at = Math.max(at, p.stop);
-  const now = Date.now();
-  if (c.follow && ch && _xt && (played || (!p.cut && at >= p.stop)) &&
-      now - at > CATCHUP_FOLLOW_MS) {
-    const next = archiveProgAt(ch, at, now);
-    if (next) {
-      diagLog('Catch-up: the archive continues');
-      startCatchup(c.chIdx, next, (at - next.start) / 1000, true, true);
-      return;
-    }
-  }
-  catchupBackToLive();
+  if (!catchupContinues(c, pos)) catchupBackToLive();
 }
 /**
- * Goes to live when a rewind got no media after all tries: the position can be
- * too new for the archive. A rewind that played keeps its position, because the
- * network can have a failure.
+ * Continues the archive after a rewind, immediately or after a wait.
+ * @param {!Object} c The catch-up.
+ * @param {number} pos The position in its program where the media ended (s).
+ * @return {boolean} False when the live stream must start.
+ */
+function catchupContinues(c, pos) {
+  const p = c.prog, ch = channels[c.chIdx], now = Date.now();
+  if (!c.follow || !ch || !_xt) return false;
+  let at = p.start + pos * 1000;
+  c.tries = pos - c.from >= CATCHUP_MISSING_SECS ? 0 : c.triesBefore + 1;
+  let wait = !!p.cut || pos - c.from < CATCHUP_MIN_SECS;
+  if (!p.cut && at > p.stop - CATCHUP_TAIL_MS) {
+    const missing = p.stop - at;
+    wait = c.opened - p.stop < CATCHUP_LATE_MS &&
+        missing > CATCHUP_MISSING_SECS * 1000 &&
+        c.tries < (missing < CATCHUP_TAIL_MS / 2 ? CATCHUP_TAIL_TRIES :
+                                                   CATCHUP_TRIES);
+    if (!wait) {
+      at = Math.max(at, p.stop);  // the last seconds are not in the archive
+      c.tries = 0;
+    }
+  }
+  if (c.tries >= CATCHUP_TRIES || (c.tries && now - at > CATCHUP_RECENT_MS) ||
+      !archiveProgAt(ch, at, now))
+    return false;
+  const ms = wait ? CATCHUP_GROW_MS - (now - c.opened) : 0;
+  const go = () => {
+    if (catchup !== c || vodPlay.active || vodMode !== 'live') return;
+    if (document.hidden || c.paused) {
+      c.growTimer = setTimeout(go, 1000);
+      return;
+    }
+    let next = archiveProgAt(ch, at, Date.now());
+    // The last moments of a program would play some seconds again
+    if (next && !next.cut && next.stop - at < CATCHUP_MISSING_SECS * 1000) {
+      at = next.stop;
+      next = archiveProgAt(ch, at, Date.now());
+    }
+    if (!next) {
+      catchupBackToLive();
+      return;
+    }
+    diagLog('Catch-up: the archive continues');
+    startCatchup(c.chIdx, next, (at - next.start) / 1000, true, true);
+    catchup.tries = catchup.triesBefore = c.tries;
+  };
+  clearTimeout(c.growTimer);
+  if (ms <= 0) {
+    go();
+    return true;
+  }
+  diagLog(`Catch-up: waits ${Math.round(ms / 1000)} s for the archive`);
+  stopStallWatchdog();
+  c.growing = true;
+  c.growTimer = setTimeout(go, ms);
+  statusArea.innerText = '⏳ Waiting for the recording …';
+  showLiveNotice(
+      'Waiting for the recording',
+      'The recording is a little behind live TV. It continues in less than 1 minute.');
+  return true;
+}
+/**
+ * Stops the wait for new media of the archive.
+ * @param {!Object} c The catch-up.
+ */
+function catchupStopGrowing(c) {
+  if (!c.growing) return;
+  c.growing = c.paused = false;
+  clearTimeout(c.growTimer);
+  hideLiveNotice();
+  statusArea.innerText = `⏪ ${c.prog.title}`;
+  startStallWatchdog();
+}
+/**
+ * Pauses or continues while the app waits for new media of the archive. At the
+ * end of the media, play() would start again at its start.
+ * @param {boolean} pause
+ */
+function catchupPauseGrowing(pause) {
+  catchup.paused = pause;
+  document.getElementById('vodPaused').classList.toggle('hidden', !pause);
+  showPlayerControls();
+}
+/**
+ * Waits for the archive, or goes to live, when a rewind got no media after all
+ * tries: the position can be too new for the archive. A rewind that played
+ * keeps its position, because the network can have a failure.
  * @return {boolean} False when the app must show the error.
  */
 function catchupGivesUp() {
-  if (!catchup || !catchup.follow || catchup.played) return false;
-  catchupBackToLive();
+  const c = catchup;
+  if (!c || !c.follow || c.played) return false;
+  if (!catchupContinues(c, c.seekTo - c.lead)) catchupBackToLive();
   return true;
 }
 // Loads the version that plays again (the return from Movies or Series). The
