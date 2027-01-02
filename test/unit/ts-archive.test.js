@@ -1060,9 +1060,12 @@ async function lagged(lag, stop = Infinity) {
     },
     set(url) {
       src.set.call(this, url);
-      const m = url.match(/(\d{4}-\d\d-\d\d):(\d\d)-(\d\d)\//);
-      start = m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`) : 0;
-      end = m ? (Math.min(now() - lag * 1000, stop) - start) / 1000 : 1e9;
+      const m = url.match(/\/(\d+)\/(\d{4}-\d\d-\d\d):(\d\d)-(\d\d)\//);
+      start = m ? Date.parse(`${m[2]}T${m[3]}:${m[4]}:00Z`) : 0;
+      end = m ?
+          Math.min(
+              (Math.min(now() - lag * 1000, stop) - start) / 1000, m[1] * 60) :
+          1e9;
       ready = now() + 2000;
       v.readyState = v.currentTime = 0;
       app.opens.push(m ? Math.round((now() - start) / 1000) : 'live');
@@ -1111,6 +1114,64 @@ test(
         assert.ok(app.opens.length <= 18, app.opens.join());
         assert.ok(app.run('!!catchup'));
       }
+    });
+
+test('a native rewind continues after the time where it started', async () => {
+  const app = await lagged(52);
+  await app.tick(5000);
+  app.run('rewindIntoArchive(Date.now() - 600000)');
+  await app.play(300);
+  // Left: the URL still ends at the time of the rewind
+  app.run('enterLivePlayer(); playerStep(-1)');
+  await app.play(1500);
+  assert.ok(app.worst <= 8, app.worst);
+  assert.ok(app.run('!!catchup && catchup.follow'));
+  assert.ok(app.opens[app.opens.length - 1] < 1000, app.opens.join());
+  // A step far back forgets the tries of a wait near live
+  app.run(
+      'catchup.tries = catchup.triesBefore = 2;' +
+      'catchupSeek(catchupPos() - 2400)');
+  await app.play(2);
+  assert.strictEqual(app.run('catchup.tries'), 0);
+});
+
+test(
+    'a guide program on the native pipeline goes to live at its end',
+    async () => {
+      const app = await lagged(52);
+      app.run(`startCatchup(0, {start: ${NOW} - 7200000,
+         stop: ${NOW} - 7200000 + 600000, title: 'G'}, 0)`);
+      await app.play(590);
+      assert.ok(app.run('!!catchup'));
+      await app.play(40);
+      assert.strictEqual(app.run('catchup'), null);
+      assert.strictEqual(app.repeat, 0);
+    });
+
+test(
+    'a busy provider does not stop a native rewind at the next part',
+    async () => {
+      const app = await lagged(52);
+      app.run('rewindIntoArchive(Date.now() - 1800000)');
+      await app.play(20);
+      app.run(
+          'catchup.next = Math.ceil(Date.now() / 60000) * 60000' +
+          ' - 1680000');
+      const n = app.opens.length;
+      let shown = false;
+      while (app.opens.length === n) await app.play(1);
+      // The provider refuses for 12 s
+      for (let i = 0; i < 4; i++) {
+        app.video.readyState = 0;
+        app.video.error = {code: 4};
+        app.video.dispatchEvent({type: 'error'});
+        await app.tick(3000);
+        shown = shown || !app.els.liveNotice.classList.contains('hidden');
+      }
+      app.video.error = null;
+      await app.play(20);
+      assert.strictEqual(shown, false);
+      assert.ok(app.run('!!catchup && catchupPos() > catchup.from + 5'));
     });
 
 test('a native rewind goes to live when the recording stops', async () => {

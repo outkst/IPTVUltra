@@ -176,7 +176,9 @@ videoPlayer.addEventListener('playing', function() {
     _perfFirstPlay = true;
     perfMark('first-playing');
   }
-  catchupEdgePlays();
+  // While a native archive waits, play() gives this event with no new picture
+  if (!(catchup && catchup.growing && catchup.base !== null))
+    catchupEdgePlays();
   if (vodPlay.active) {
     document.getElementById('vodLoading').classList.add('hidden');
     document.getElementById('vodPaused').classList.add('hidden');

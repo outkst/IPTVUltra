@@ -640,7 +640,10 @@ function catchupOpenAt(c, pos) {
   }
   c.seekTo = pos;
   // The new position can be too new for the archive
-  if (catchupIsRecent(c)) c.played = false;
+  if (catchupIsRecent(c))
+    c.played = false;
+  else
+    c.tries = c.triesBefore = 0;
   stopStallWatchdog();
   catchupLoad(c);
   startStallWatchdog();
@@ -877,6 +880,15 @@ function catchupEnded() {
 // The archive is about 1 minute behind live (measured on the C4, 2027-01-02)
 const CATCHUP_BEHIND_MS = 2 * 60 * 1000;
 /**
+ * Tells if the position is at the end of the program: the URL of the archive
+ * has no media after it.
+ * @param {!Object} c The catch-up.
+ * @return {boolean}
+ */
+function catchupAtProgEnd(c) {
+  return catchupPos() >= c.dur - CATCHUP_MIN_SECS;
+}
+/**
  * Tells if the native pipeline is near the end of the media that the archive
  * had when it opened. The video then stops with no `ended` event.
  * After a wait with no new media, the time does not count.
@@ -886,7 +898,7 @@ function catchupNearEnd() {
   const c = catchup;
   return !!c && c.base !== null && !c.waits && !vodPlay.active &&
       vodMode === 'live' && !catchupNoMeta() &&
-      (c.tries > 0 ||
+      (c.tries > 0 || catchupAtProgEnd(c) ||
        c.prog.start + catchupPos() * 1000 > c.opened - CATCHUP_BEHIND_MS);
 }
 // A shorter time between 2 connections would stop the picture too frequently
@@ -897,9 +909,13 @@ const CATCHUP_NEXT_MS = 3 * 60 * 1000;
  * @param {!Object} c The catch-up.
  */
 function catchupSetNext(c) {
-  const min = Math.floor((c.opened - ARCHIVE_NATIVE_BEHIND_MS) / 60000) * 60000;
-  c.next = min - c.prog.start - c.base * 1000 >= CATCHUP_NEXT_MS &&
-          min < c.prog.stop - CATCHUP_TAIL_MS ?
+  const p = c.prog;
+  let ms = c.opened - ARCHIVE_NATIVE_BEHIND_MS;
+  // The URL of a program that is on ends at the time of the rewind
+  if (p.cut) ms = Math.min(ms, p.stop);
+  const min = Math.floor(ms / 60000) * 60000;
+  c.next = min - p.start - c.base * 1000 >= CATCHUP_NEXT_MS &&
+          (p.cut || min < p.stop - CATCHUP_TAIL_MS) ?
       min :
       0;
 }
@@ -913,7 +929,12 @@ function catchupAtNext() {
   if (catchupPos() < pos) return;
   c.next = 0;
   if (catchupPos() > pos + CATCHUP_MISSING_SECS) return;
-  if (c.follow && catchupContinues(c, pos)) return;
+  // A provider with 1 connection can count the old one for some seconds
+  _tsHandOverAt = Date.now();
+  if (c.follow && catchupContinues(c, pos)) {
+    catchupEdgePlays();  // the archive has this minute: no notice
+    return;
+  }
   c.seekTo = pos;
   stopStallWatchdog();
   catchupLoad(c);
@@ -928,8 +949,8 @@ function catchupStopped() {
   const c = catchup;
   if (!catchupNearEnd()) return false;
   // A program from the guide that played for some time: the archive has more
-  if (!c.follow &&
-      Date.now() - c.prog.start - catchupPos() * 1000 > CATCHUP_LATE_MS)
+  if (!c.follow && !catchupAtProgEnd(c) &&
+      Date.now() - c.prog.start - catchupPos() * 1000 > CATCHUP_BEHIND_MS)
     return false;
   diagLog('Catch-up: the video stopped at the end of the recording');
   catchupEnded();
@@ -1003,10 +1024,10 @@ function catchupContinues(c, pos) {
   } else {
     // The video of the native pipeline did not end (catchupStopped): it can
     // continue before the wait ends
-    const from = catchupPos();
+    const from = videoPlayer.currentTime;
     const tick = () => {
       if (catchup !== c) return;
-      if (!videoPlayer.ended && catchupPos() > from + 0.5)
+      if (!videoPlayer.ended && videoPlayer.currentTime > from + 0.5)
         catchupEdgePlays();
       else if (Date.now() - now < ms)
         c.growTimer = setTimeout(tick, 1000);
