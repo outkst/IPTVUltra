@@ -320,6 +320,16 @@ function catchupExt() {
   return liveMseEngine() === 'shaka' && !_catchupHlsFailed ? 'm3u8' : 'ts';
 }
 /**
+ * Tells if only the native pipeline can play the archive of a channel: Shaka
+ * Player could not play its live stream, and the archive has the same media.
+ * On the C4, the tries of Shaka Player took 30 s (2027-01-02).
+ * @param {!Object} ch The channel.
+ * @return {boolean}
+ */
+function catchupNative(ch) {
+  return _hlsBroken.has(ch.url);
+}
+/**
  * Tells if a URL is the .ts archive of the catch-up, and the app can play it.
  * @param {string} url
  * @return {boolean}
@@ -688,7 +698,8 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
   _reloadAttempts = 0;
   // The archive starts at a full minute. After a rewind, the position must be
   // exact each time that the archive continues.
-  const lead = follow ? prog.start % 60000 / 1000 : 0;
+  const native = catchupNative(ch);
+  const lead = follow || native ? prog.start % 60000 / 1000 : 0;
   catchup = {
     chIdx,
     // The live version to go back to: the version that played (with the
@@ -707,7 +718,8 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     edge: false,     // true until media came that was maybe too new
     paused: false,   // true when you pause during that wait
     from: startAt > 0 ? startAt : 0,
-    url: catchupUrl(ch, prog),
+    url: catchupUrl(ch, prog, prog.start, native ? 'ts' : catchupExt()),
+    native,  // true when the native pipeline plays it
     shift: prog.start - epgUnshiftTime(prog.start),
     dur: (prog.stop - prog.start) / 1000,
     seekTo: (startAt > 0 ? startAt : 0) + lead,
@@ -883,12 +895,15 @@ function catchupPauseGrowing(pause) {
   showPlayerControls();
 }
 /**
- * Gives the number of automatic reloads. A rewind with no picture has 1,
- * because its position can be too new for the archive.
+ * Gives the number of reloads for a picture that does not start. A rewind has
+ * 1 when its position can be too new for the archive.
  * @return {number}
  */
-function maxAutoReloads() {
-  return catchup && catchup.follow && !catchup.played ? 1 : MAX_AUTO_RELOADS;
+function maxStallReloads() {
+  const c = catchup;
+  if (!c || !c.follow || c.played) return MAX_AUTO_RELOADS;
+  const at = c.prog.start + (c.seekTo - c.lead) * 1000;
+  return Date.now() - at < CATCHUP_RECENT_MS ? 1 : MAX_AUTO_RELOADS;
 }
 /**
  * Waits for the archive, or goes to live, when a rewind got no media after all

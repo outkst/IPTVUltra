@@ -68,7 +68,7 @@ function startStallWatchdog() {
                 limit * STALL_CHECK_INTERVAL_MS / 1000} s (readyState ${
                 videoPlayer.readyState}, t=${t.toFixed(1)} s)`,
             '');
-        if (_reloadAttempts >= maxAutoReloads()) {
+        if (_reloadAttempts >= maxStallReloads()) {
           // Budget exhausted: try another source of the same channel, else stop
           // hammering it and tell the user
           stopStallWatchdog();
@@ -634,7 +634,7 @@ function reloadStream(auto, cause) {
   stopStallWatchdog();
   // A catch-up continues from the position in the program
   if (c) catchupKeepPosition(c.url);
-  if (c && !isAuto) c.native = false;
+  if (c && !isAuto) c.native = catchupNative(channels[c.chIdx]);
   const url = c ? c.url : channels[currentChannelIndex].url;
   const wasPlaying = waited || !videoPlayer.paused;
   videoPlayer.pause();

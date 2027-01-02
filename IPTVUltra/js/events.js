@@ -302,7 +302,7 @@ videoPlayer.addEventListener('error', function() {
     noteStreamFailureForAccount(
         currentChannelIndex);  // first failure: is it the account rather than
                                // the channel?
-  if (_reloadAttempts >= maxAutoReloads()) {
+  if (_reloadAttempts >= MAX_AUTO_RELOADS) {
     if (!catchupGivesUp() && !tryAlternateSource(msg)) showStreamError(msg);
     return;
   }

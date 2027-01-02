@@ -895,6 +895,21 @@ test('a rewind continues in the next program', async () => {
   assert.strictEqual(app.run('catchupPos()'), 0);
 });
 
+test('a channel that Shaka Player cannot play rewinds native', async () => {
+  const app = await rewind({hls: true});
+  app.run('_hlsBroken.add(channels[0].url)');
+  const loads = app.run('loads.length');
+  await app.to(40);
+  assert.strictEqual(app.run('loads.length'), loads);
+  assert.match(app.video.src, /2026-12-31:19-00\/1\.ts$/);
+  app.video.readyState = 1;
+  app.video.dispatchEvent({type: 'loadedmetadata'});
+  assert.strictEqual(app.video.currentTime, 1200);
+  app.run('reloadStream()');
+  await app.load();
+  assert.strictEqual(app.run('loads.length'), loads);
+});
+
 test('a rewind continues as HLS and on the native pipeline', async () => {
   const hls = await rewind({hls: true});
   await hls.to(40);
