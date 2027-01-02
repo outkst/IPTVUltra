@@ -93,7 +93,9 @@ async function rewindIntoArchiveTests(page) {
   });
   // A hold moves the virtual position further back than a short press
   const isArchive = (a, maxMs = 72000) => !!a && a.player &&
-      Math.abs(a.stop - a.at) < 2000 &&
+      // Soon after a half hour, the position is in the program before
+      (Math.abs(a.stop - a.at) < 2000 ||
+       (a.stop % 1800000 === 0 && a.stop < a.at)) &&
       a.at - (a.start + a.startAt * 1000) >= 69000 &&
       a.at - (a.start + a.startAt * 1000) < maxMs &&
       /\/timeshift\/user\/pass\/\d+\/[\d:-]+\/50\.ts$/.test(a.url);
