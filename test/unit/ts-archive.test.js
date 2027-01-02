@@ -374,11 +374,13 @@ test('an archive that fails plays on the native pipeline', async () => {
   r.send(json({error: 'codec'}));
   await app.flush();
   await app.tick(10);
-  assert.match(app.video.src, /\/30\/2026-12-31:18-00\/1\.ts$/);
+  // The native pipeline opens the full minute and does not seek
+  assert.match(app.video.src, /\/28\/2026-12-31:18-02\/1\.ts$/);
   app.video.readyState = 1;
   app.video.dispatchEvent({type: 'loadedmetadata'});
-  assert.strictEqual(app.video.currentTime, 130);
-  assert.strictEqual(app.run('catchupPos()'), 130);
+  assert.strictEqual(app.video.currentTime, 0);
+  app.video.currentTime = 7;
+  assert.strictEqual(app.run('catchupPos()'), 127);
   // The next program of the channel plays there immediately
   const n = app.server.requests.length;
   await app.catchup(0);
@@ -389,7 +391,7 @@ test('a programme that is not in the archive', async () => {
   const app = await setup({answer: () => ({status: 404})});
   await app.catchup(130);
   await app.tick(10);
-  assert.match(app.video.src, /18-00\/1\.ts$/);
+  assert.match(app.video.src, /18-02\/1\.ts$/);
   app.server.answer = null;
   const n = app.server.requests.length;
   await app.catchup(0);
@@ -578,7 +580,8 @@ test(
       await app.tick(10);
       app.video.readyState = 1;
       app.video.dispatchEvent({type: 'loadedmetadata'});
-      assert.strictEqual(app.video.currentTime, 140);
+      assert.match(app.video.src, /18-02\/1\.ts$/);
+      assert.strictEqual(app.run('catchupPos()'), 80);
     });
 
 test('Shaka Player starts during a .ts catch-up with hls.js', async () => {
@@ -736,7 +739,7 @@ test('reloads on the native pipeline keep the position', async () => {
     await app.tick(10);
     app.video.readyState = 1;
     app.video.dispatchEvent({type: 'loadedmetadata'});
-    assert.strictEqual(app.video.currentTime, 140);
+    assert.strictEqual(app.run('catchupPos()'), 80);
     app.run('reloadStream()');
     await app.flush();
   }
@@ -901,16 +904,77 @@ test('a channel that Shaka Player cannot play rewinds native', async () => {
   const loads = app.run('loads.length');
   await app.to(40);
   assert.strictEqual(app.run('loads.length'), loads);
-  assert.match(app.video.src, /2026-12-31:19-00\/1\.ts$/);
-  // A step before the metadata counts
+  assert.match(app.video.src, /2026-12-31:19-20\/1\.ts$/);
+  // A step before the metadata counts, and quick steps open 1 connection
   assert.strictEqual(app.run('catchupPos()'), 1200);
-  app.run('catchupSeek(catchupPos() - 20)');
+  app.run('catchupSeek(catchupPos() - 10)');
+  app.run('catchupSeek(catchupPos() - 10)');
+  assert.strictEqual(app.run('catchupPos()'), 1180);
+  await app.load();
+  assert.match(app.video.src, /2026-12-31:19-19\/1\.ts$/);
   app.video.readyState = 1;
-  app.video.dispatchEvent({type: 'loadedmetadata'});
-  assert.strictEqual(app.video.currentTime, 1180);
+  app.video.currentTime = 20;
+  assert.strictEqual(app.run('catchupPos()'), 1160);
+  // A step forward goes to the next minute, not back to the start of this one
+  app.run('catchupSeek(catchupPos() + 10)');
+  await app.load();
+  assert.match(app.video.src, /2026-12-31:19-20\/1\.ts$/);
+  assert.strictEqual(app.run('catchupPos()'), 1200);
+  assert.strictEqual(app.run('_seekRange().end'), 3600);
+  // After the last full minute, the video plays on
+  app.video.readyState = 1;
+  app.video.currentTime = 2380;
+  app.run('catchupSeek(3590)');
+  await app.load();
+  assert.match(app.video.src, /2026-12-31:19-20\/1\.ts$/);
+  assert.strictEqual(app.run('catchupPos()'), 3580);
   app.run('reloadStream()');
   await app.load();
   assert.strictEqual(app.run('loads.length'), loads);
+});
+
+test('a native step near live waits for the recording', async () => {
+  const app = await rewind({hls: true});
+  app.run('_hlsBroken.add(channels[0].url)');
+  await app.to(40);
+  app.video.readyState = 1;
+  app.video.currentTime = 30;
+  app.run('_reloadAttempts = 3');
+  app.run('catchupSeek(catchup.dur - 1)');
+  await app.load();
+  // A new position gets all the automatic reloads
+  assert.strictEqual(app.run('_reloadAttempts'), 0);
+  assert.strictEqual(app.run('catchup.played'), false);
+  app.video.readyState = 0;
+  app.video.currentTime = 0;
+  assert.strictEqual(app.run('catchupTooNew()'), true);
+  assert.strictEqual(app.run('catchupGivesUp()'), true);
+  assert.notStrictEqual(app.run('catchup'), null);
+  // A program from the guide goes to live
+  app.run('catchupStopGrowing(catchup); catchup.follow = false');
+  assert.strictEqual(app.run('catchupGivesUp()'), true);
+  assert.strictEqual(app.run('catchup'), null);
+});
+
+test('a step after the end does not play the same file again', async () => {
+  const app = await rewind({hls: true});
+  app.run('_hlsBroken.add(channels[0].url)');
+  await app.to(40);
+  app.video.readyState = 1;
+  app.video.currentTime = 60;
+  app.run('catchup.growing = true');
+  let plays = 0;
+  const play = app.video.play;
+  app.video.play = () => {
+    plays++;
+    return play.call(app.video);
+  };
+  app.video.ended = true;
+  app.run('_seekToPos(catchupPos() - 10); _playAfterSeek()');
+  assert.strictEqual(plays, 0);
+  app.video.ended = false;
+  await app.load();
+  assert.ok(plays > 0);
 });
 
 test('a rewind continues as HLS and on the native pipeline', async () => {
@@ -924,12 +988,13 @@ test('a rewind continues as HLS and on the native pipeline', async () => {
   const native = await rewind();
   native.run(`settings.liveBuffer = 0`);
   await native.to(40);
-  native.video.currentTime = 1200;
-  await native.end(2400);
-  assert.match(native.video.src, /\/10[01]\/2026-12-31:19-00\/1\.ts$/);
+  // Near the full minute: no second plays again
+  await native.end(2396);
+  assert.match(native.video.src, /\/40\/2026-12-31:20-00\/1\.ts$/);
   native.video.readyState = 1;
   native.video.dispatchEvent({type: 'loadedmetadata'});
-  assert.strictEqual(native.video.currentTime, 3600);
+  assert.strictEqual(native.video.currentTime, 0);
+  assert.strictEqual(native.run('catchupPos()'), 3600);
 });
 
 test('a rewind waits for the recording, then it continues', async () => {
@@ -968,7 +1033,7 @@ test('a rewind that played shows an error, not the wait', async () => {
   app.video.readyState = 4;
   assert.strictEqual(app.run('catchupTooNew()'), true);
   app.video.dispatchEvent({type: 'playing'});
-  app.video.currentTime = app.run('catchup.seekTo') + 20;
+  app.video.currentTime = 20;
   assert.strictEqual(app.run('catchupTooNew()'), false);
   assert.strictEqual(app.els.liveNotice.classList.contains('hidden'), true);
 });
@@ -1007,8 +1072,7 @@ test('a rewind goes to live when the recording does not grow', async () => {
   const app = await rewind();
   app.run('settings.liveBuffer = 0');  // the native pipeline
   await app.to(3);
-  const from = app.run('catchup.seekTo');
-  app.video.currentTime = from + 20;
+  app.video.currentTime = 20;
   const t = app.run('Date.now()');
   for (let i = 0; i < 12 && app.run('catchup'); i++) {
     await app.end(0);
@@ -1016,7 +1080,7 @@ test('a rewind goes to live when the recording does not grow', async () => {
     await app.load();
     app.run('stopStallWatchdog()');
     if (app.run('catchup'))
-      app.video.currentTime = app.run('catchup.seekTo');  // no new media
+      app.video.currentTime = app.run('catchup.from - catchup.base');
   }
   assert.strictEqual(app.run('catchup'), null);
   const min = (app.run('Date.now()') - t) / 60000;
@@ -1182,8 +1246,10 @@ test('a longer rewind after a short one continues at the end', async () => {
   const app = await rewind();
   app.run('settings.liveBuffer = 0');
   await app.to(0.2);
-  app.video.currentTime = app.run('catchup.seekTo');
   app.run('catchupSeek(catchupPos() - 600)');
+  await app.load();
+  app.video.currentTime = 0;
+  app.run('stopStallWatchdog()');
   await app.end(590);  // the archive is 10 s late
   assert.strictEqual(prog(app)[0], 'Match');
 });

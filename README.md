@@ -31,6 +31,8 @@ and it shows a program guide (EPG).
   the start of the buffer. After that, the archive continues until you select
   **Back to live**. An archive is a little behind live TV. When the rewind gets
   to its newest part, the picture waits until the archive continues.
+  Some `.ts` channels can only play on the player of the TV. On these channels,
+  the archive starts at a full minute, so each step goes to a full minute.
 - **Player.** The banner of the player shows the channel number, the current
   program, the next program, and the video format (codec, resolution, and
   frame rate). In the player, you can also select the subtitle track and the

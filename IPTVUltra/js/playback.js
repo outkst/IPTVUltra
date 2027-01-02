@@ -654,9 +654,6 @@ function reloadStream(auto, cause) {
     liveUms = null;
   } else
     liveUmsRefresh();
-  // Shaka Player gets the position with its load (loadShakaSource).
-  // catchupSeekOnLoad does nothing for a .ts archive in Shaka Player.
-  if (c && !liveEngine.shaka) catchupSeekOnLoad(c);
   if (wasPlaying || isAuto) videoPlayer.play().catch(e => console.log);
   startStallWatchdog();
   const reloading = catchupAtEdge() ? CATCHUP_WAIT_TEXT :

@@ -285,7 +285,7 @@ function updateLiveOsd() {
     document.getElementById('vodOsdSub').textContent =
         `${p.title} · ${formatClock(p.start)} – ${formatClock(p.stop)}`;
     // The media of a .ts archive has only a part of the program
-    const dur = (!catchupStream() && isFinite(videoPlayer.duration) &&
+    const dur = (!catchupIsPart() && isFinite(videoPlayer.duration) &&
                  videoPlayer.duration) ||
         catchup.dur || 0;
     // A scrub or a step that waits shows its virtual position

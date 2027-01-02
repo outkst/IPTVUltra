@@ -59,7 +59,7 @@ test('a catch-up keeps its position after a network error', async () => {
   await app.fire(NETWORK_ERROR);
   assert.match(app.video.src, /\/timeshift\/.*\.ts$/);
   await metadata(app);
-  assert.strictEqual(app.video.currentTime, 2400);
+  assert.strictEqual(app.run('catchupPos()'), 2400);
   // The archive played as HLS: the next catch-up uses HLS again
   assert.strictEqual(app.run('catchupExt()'), 'm3u8');
 });

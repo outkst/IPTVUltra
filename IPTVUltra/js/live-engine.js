@@ -659,11 +659,12 @@ function loadLiveSource(url, cause = '') {
   const reuse = engine === 'shaka' && !!_shakaPlayer && !_shakaTeardown &&
       _shakaPlayer.getMediaElement() === videoPlayer;
   liveEngineDestroy(engine === 'shaka');
+  const c = catchup && catchup.url === url ? catchup : null;
   if (!engine) {
-    if (catchup) catchupStopSeek(catchup);
-    setNativeSrc(nativeLiveUrl(url));
+    setNativeSrc(c ? catchupNativeUrl(c) : nativeLiveUrl(url));
     return false;
   }
+  if (c) c.base = null;
   liveEngine.url = url;
   liveEngine.tech = '';
   liveEngine.recovered = false;
@@ -2310,7 +2311,7 @@ let _stepPos = null;   // VOD and catch-up (s)
 let _stepWall = null;  // live (clock ms)
 
 function _seekRange() {
-  if (!vodPlay.active && catchupStream()) return {start: 0, end: catchup.dur};
+  if (!vodPlay.active && catchupIsPart()) return {start: 0, end: catchup.dur};
   // A catch-up through Shaka Player is a VOD playlist: the full programme is
   // seekable
   if (liveEngineActive() && !vodPlay.active && !catchup) {
@@ -2343,6 +2344,16 @@ function _seekToPos(pos) {
       videoPlayer.currentTime = pos;
   } catch (_) { /* not seekable yet */
   }
+}
+
+/**
+ * Plays after a seek. A .ts archive on the native pipeline that ended starts
+ * with its next load: play() would start the same file again from 0.
+ */
+function _playAfterSeek() {
+  if (videoPlayer.ended && !vodPlay.active && catchup && catchup.base !== null)
+    return;
+  videoPlayer.play().catch(() => {});
 }
 
 function _getRampSpeed(ramp, heldMs) {
@@ -2471,7 +2482,7 @@ function _flushStep() {
     const p = _stepPos;
     _stepPos = null;
     _seekToPos(p);
-    videoPlayer.play().catch(() => {});
+    _playAfterSeek();
   }
 }
 
@@ -2628,7 +2639,7 @@ function _stopHold() {
     const target = _scrubPos;
     _scrubPos = null;
     _seekToPos(target);
-    videoPlayer.play().catch(() => {});
+    _playAfterSeek();
     if (playerActive()) showVodOsd();
     return;
   }
