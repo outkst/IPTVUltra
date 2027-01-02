@@ -644,6 +644,7 @@ function loadLiveSource(url, cause = '') {
     _livePick.audio = undefined;
   }
   _lastStreamOpenAt = Date.now();
+  _shakaRecovers = [];
   _capSentenceEnd = true;  // the first caption of a source starts a sentence
   clearLiveCaptions();
   if (cause) {
@@ -1327,8 +1328,9 @@ function tsStreamFailed(url, reason, refused) {
     const always = refused && reason !== 'not-ts' &&
         !(stream.raw && TS_ANSWER_REASON.test(reason));
     _tsRefused.set(url, always ? Infinity : Date.now() + TS_REFUSED_MS);
-    // Media that Shaka Player cannot play tells nothing about other channels
-    if (!stream.played && !(stream.raw && always))
+    // A file, and media that Shaka Player cannot play, tell nothing about other
+    // channels
+    if (!stream.played && !(stream.raw && (always || /a file/.test(reason))))
       tsProviderCount(url, 'failed');
   }
   if (tsOnly) {

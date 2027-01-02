@@ -326,7 +326,7 @@ function settingsRows() {
       type: 'choice',
       label: 'Live rewind buffer',
       sub:
-          'HLS channels: pause and rewind live TV up to this far back. Limited by TV memory (about 70 MB): HD channels reach 1–3 min, SD channels more',
+          'HLS and .ts channels: pause and rewind live TV up to this far back. Limited by TV memory (about 70 MB): HD channels reach 1–3 min, SD channels more',
       options: LIVE_BUFFER_OPTIONS,
       get: () => settings.liveBuffer,
       set: v => {
@@ -343,7 +343,7 @@ function settingsRows() {
       type: 'choice',
       label: 'Live engine',
       sub:
-          'Plays HLS channels with the rewind buffer. Shaka Player also plays E-AC-3 audio in MPEG-TS segments, which hls.js cannot play',
+          'Plays channels with the rewind buffer. Only Shaka Player plays .ts channels and E-AC-3 audio in MPEG-TS segments',
       options: LIVE_ENGINE_OPTIONS,
       get: () => settings.liveEngine,
       set: v => {

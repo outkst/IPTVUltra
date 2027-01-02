@@ -900,4 +900,39 @@ test('the clock is correct after hidden times and new clocks', async () => {
   assert.ok(Math.abs(span - total - lag) < 0.1, `${span} ${total} ${lag}`);
 });
 
+test('the decode errors of a channel do not count for the next', async () => {
+  const app = await setup();
+  app.run('ShakaError.Code.VIDEO_ERROR = 3016');
+  await app.send(await app.play(0), STREAM);
+  for (let i = 0; i < 2; i++)
+    app.run(`_shakaPlayer.fire('mediasourcerecovered')`);
+  await app.send(await app.play(1), STREAM);
+  app.run(`_shakaPlayer.fire('mediasourcerecovered')`);
+  await app.flush();
+  assert.match(lastLoad(app), /^iptvts/);
+});
+
+test('files do not stop the .ts streams of their provider', async () => {
+  const app = await setup(() => ({length: '5000'}));
+  for (let i = 0; i < 4; i++) {
+    app.run(
+        `channels[${i}].url = 'http://tv/file${i}.ts'; selectChannel(${i})`);
+    await app.flush();
+    await app.tick(1000);
+  }
+  assert.strictEqual(
+      app.run(`tsLiveUrl('http://tv/live.ts')`), 'http://tv/live.ts');
+});
+
+test('a hidden live channel opens no connection', async () => {
+  const app = await setup();
+  await app.send(await app.play(0), STREAM);
+  app.document.hidden = true;
+  app.document.dispatchEvent({type: 'visibilitychange'});
+  const n = app.server.requests.length;
+  await app.tick(200000);
+  assert.strictEqual(app.server.requests.length, n);
+  assert.strictEqual(app.run('currentChannelIndex'), 0);
+});
+
 runTests();

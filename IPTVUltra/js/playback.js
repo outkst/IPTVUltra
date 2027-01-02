@@ -29,8 +29,9 @@ function startStallWatchdog() {
         !vodPlay.active &&
         (_RE_LIVE_TS.test(videoPlayer.currentSrc || '') || _srcNoEnd);
     if ((videoPlayer.paused && !liveEnded) || currentChannelIndex < 0 ||
-        liveEngine.engineWait ||
-        (catchupStream() && (document.hidden || catchupStream().overlaps)) ||
+        // A hidden app closed its stream
+        document.hidden || liveEngine.engineWait ||
+        (catchupStream() && catchupStream().overlaps) ||
         (liveEngineActive() &&
          (videoPlayer.readyState === 0 || liveEngine.placeholder))) {
       stallCount = 0;
@@ -693,9 +694,9 @@ function goToHomeScreen() {
     _playlistRefreshCtl.abort();
     _playlistRefreshCtl = null;
   }
-  if (_m3uAbortController) {
-    _m3uAbortController.abort();
-    _m3uAbortController = null;
+  if (_loadAbortController) {
+    _loadAbortController.abort();
+    _loadAbortController = null;
   }
 
   // Stop all timers

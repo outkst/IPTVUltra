@@ -660,4 +660,17 @@ test('a playlist that you delete during its load stays deleted', async () => {
   }
 });
 
+test('a delete stops the requests of an Xtream playlist', async () => {
+  const app = loadApp({fetch: (u, init) => noAnswer(init)});
+  app.run(`IDBKeyRange.lowerBound = (a) => a;
+    savedPlaylists = [{type: 'xtream', url: 'http://h', username: 'u',
+      password: 'p'}, {name: 'B', url: 'b'}];
+    loadXtreamPlaylist('http://h', 'u', 'p', '')`);
+  await app.tick(100);
+  app.run('removePlaylist(0)');
+  for (let i = 0; i < 5; i++) await app.flush();
+  assert.strictEqual(app.run('isLoading'), false);
+  assert.doesNotMatch(app.els.startStatusMessage.textContent, /Error/);
+});
+
 runTests();

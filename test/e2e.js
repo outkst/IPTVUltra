@@ -5377,7 +5377,8 @@ async function rawTsTests(page) {
   // The codec line of a catch-up has no live rewind reach (⏪)
   check(
       'catch-up with Shaka Player: the archive as HLS (VOD) from its position',
-      /\/timeshift\/user\/pass\/30\/[\d:-]+\/50\.m3u8$/.test(scu0.url) &&
+      // 31: the URL starts at the full minute before the program
+      /\/timeshift\/user\/pass\/3[01]\/[\d:-]+\/50\.m3u8$/.test(scu0.url) &&
           scu0.shaka && scu0.osd === '' && scu.live === false && scu.t >= 1.5 &&
           scu.range.start === 0 && scu.range.end >= 5 &&
           /^H\.264/.test(scu.tech) && !/⏪/.test(scu.tech),

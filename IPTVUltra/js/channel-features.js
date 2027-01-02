@@ -1023,6 +1023,12 @@ function noteCurrentStreamTech() {
   const ks = Object.keys(_streamTech);
   if (ks.length > STREAM_TECH_MAX) delete _streamTech[ks[0]];
   saveJson(STREAM_TECH_KEY, _streamTech);
+  // Reads the channels again after the picture, not in the next channel change
+  if (!_measuredRows && settings.bestVersion !== false)
+    setTimeout(() => {
+      if (channels[currentChannelIndex])
+        measuredAlternates(currentChannelIndex);
+    }, 1000);
 }
 function versionsOf(idx) {
   return channels[idx] ? [idx].concat(alternateSources(idx)) : [];

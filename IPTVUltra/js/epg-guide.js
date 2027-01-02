@@ -136,7 +136,7 @@ function epgPastHours() {
 // auth call). Past programmes come from get_simple_data_table (full table incl.
 // history, with has_archive); the short EPG only lists what is coming up. While
 // a timeshift stream plays, `catchup` holds the programme and the live slot
-// plays it through the native pipeline; any channel change returns to live.
+// plays it; any channel change returns to live.
 let catchup = null;  // { chIdx, prog, url, dur } while a timeshift stream plays
 let epgFocusT = 0;   // programme cursor time in the guide (ms); 0 = "now"
 const _epgFullFetched = new Set();  // tvgIds whose full table (history) has
@@ -434,9 +434,9 @@ function catchupSeekOnLoad(c) {
  */
 function catchupKeepPosition(url) {
   if (!catchup || catchup.url !== url) return;
-  if (catchup.moveTo >= 0 ||
-      (videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0))
-    catchup.seekTo = catchupPos();
+  const plays = videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0;
+  if (plays) catchup.played = true;
+  if (catchup.moveTo >= 0 || plays) catchup.seekTo = catchupPos();
 }
 /**
  * Gives the position in the program of a catch-up. The media time of a .ts
@@ -490,6 +490,8 @@ const CATCHUP_SEEK_WAIT_MS = 400;
  */
 function catchupSeek(pos) {
   const c = catchup, s = catchupStream();
+  // catchupEnded: the media from the earliest position counts as played
+  c.from = Math.min(c.from, Math.max(0, pos - (s ? 0 : catchupLead(c))));
   if (!s) {
     videoPlayer.currentTime = pos;
     return;
@@ -686,6 +688,7 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     prog,
     follow,
     opened: Date.now(),
+    played: false,  // true when a reload found that the video played
     from: startAt > 0 ? startAt : 0,
     url: catchupUrl(ch, prog),
     shift: prog.start - epgUnshiftTime(prog.start),
@@ -761,11 +764,12 @@ function catchupEnded() {
 }
 /**
  * Goes to live when a rewind got no media after all tries: the position can be
- * too new for the archive.
- * @return {boolean} False when no rewind plays.
+ * too new for the archive. A rewind that played keeps its position, because the
+ * network can have a failure.
+ * @return {boolean} False when the app must show the error.
  */
 function catchupGivesUp() {
-  if (!catchup || !catchup.follow) return false;
+  if (!catchup || !catchup.follow || catchup.played) return false;
   catchupBackToLive();
   return true;
 }
@@ -2799,7 +2803,9 @@ function epgMinuteTick() {
 async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
   if (isLoading) return;
   isLoading = true;
-  _loadKey = 'x:' + serverUrl.replace(/\/$/, '') + '|' + username;
+  const base = serverUrl.replace(/\/$/, '');
+  const key = _loadKey = 'x:' + base + '|' + username;
+  const ctl = _loadAbortController = new AbortController();
   resetLazyEpg();
   xmltvSetSource(epgUrl);
   resetVodState(false);
@@ -2809,12 +2815,10 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
   updateStartStatus('Connecting to Xtream API …', false, false, true, 0);
   showLoading(true, 'Connecting to Xtream API …');
 
-  const base = serverUrl.replace(/\/$/, '');
   const u = encodeURIComponent(username);
   const pw = encodeURIComponent(password);
 
   try {
-    const key = 'x:' + base + '|' + username;
     const cached = await cacheGet('playlists', key);
     if (_loadKey !== key) return;
     if (cached && Array.isArray(cached.channels) && cached.channels.length) {
@@ -2830,11 +2834,11 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
     // 1. Authenticate (only on a fresh load; a cached list is trusted until the
     // background refresh)
     const authData = await netFetch(
-        `${base}/player_api.php?username=${u}&password=${pw}`, NET_ANSWER_MS,
-        r => {
+        `${base}/player_api.php?username=${u}&password=${pw}`,
+        NET_ANSWER_MS, r => {
           if (!r.ok) throw new Error(`Auth HTTP ${r.status}`);
           return r.json();
-        });
+        }, ctl.signal);
     if (authData.user_info && authData.user_info.auth === 0)
       throw new Error('Invalid username or password');
     updateStartStatus(
@@ -2844,7 +2848,8 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
     const state = {};
     const parsed = await xtreamFetchChannels(
         base, username, password,
-        (msg, pct) => updateStartStatus(msg, false, false, true, pct), state);
+        (msg, pct) => updateStartStatus(msg, false, false, true, pct), state,
+        ctl.signal);
     if (_loadKey !== key) return;
     applyXtreamChannels(parsed, base, username, password, false, tz);
     // A list with no categories is not complete: the next start loads it
@@ -2858,10 +2863,13 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
       tz
     });
   } catch (err) {
-    updateStartStatus(`Error: ${err.message}`, true, false, false, 0);
-    setLoadSelectedButtonEnabled(true);
+    if (_loadKey === key) {  // else you deleted the playlist
+      updateStartStatus(`Error: ${err.message}`, true, false, false, 0);
+      setLoadSelectedButtonEnabled(true);
+    }
   } finally {
     isLoading = false;
+    _loadAbortController = null;
     showLoading(false);
     setTimeout(() => {
       if (!startPage.classList.contains('hidden'))
@@ -2873,9 +2881,10 @@ async function loadXtreamPlaylist(serverUrl, username, password, epgUrl) {
 // shape in batches. progress(msg, pct) is optional (the start page shows it;
 // the background refresh passes null). state.noCats becomes true when the
 // provider sent no categories, but the channels have a category.
-// state.catsFailed becomes true when also the category request failed.
+// state.catsFailed becomes true when also the category request failed. `signal`
+// (optional) stops the requests.
 async function xtreamFetchChannels(
-    base, username, password, progress, state = {}) {
+    base, username, password, progress, state = {}, signal) {
   const u = encodeURIComponent(username), pw = encodeURIComponent(password);
   const note = (msg, pct) => {
     if (progress) progress(msg, pct);
@@ -2885,7 +2894,7 @@ async function xtreamFetchChannels(
     const cats = await netFetch(
         `${base}/player_api.php?username=${u}&password=${
             pw}&action=get_live_categories`,
-        NET_DOWNLOAD_MS, r => r.ok ? r.json() : null);
+        NET_DOWNLOAD_MS, r => r.ok ? r.json() : null, signal);
     gotCats = Array.isArray(cats);
     if (gotCats)
       cats.forEach(c => {
@@ -2900,7 +2909,7 @@ async function xtreamFetchChannels(
       NET_DOWNLOAD_MS, (r, kick) => {
         if (!r.ok) throw new Error(`Streams HTTP ${r.status}`);
         return netText(r, kick);
-      });
+      }, signal);
   note('Parsing channels …', 55);
   await new Promise(r => setTimeout(r, 0));  // yield before heavy JSON parse
   const streams = JSON.parse(streamsText);

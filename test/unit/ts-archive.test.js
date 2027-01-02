@@ -1053,6 +1053,31 @@ test('the watchdog waits while a connection sends old media', async () => {
   assert.ok(await attempts(false) > 0);
 });
 
+test('a longer rewind after a short one continues at the end', async () => {
+  const app = await rewind();
+  app.run('settings.liveBuffer = 0');
+  await app.to(0.2);
+  app.video.currentTime = app.run('catchup.seekTo');
+  app.run('catchupSeek(catchupPos() - 600)');
+  await app.end(590);  // the archive is 10 s late
+  assert.strictEqual(prog(app)[0], 'Match');
+});
+
+test('a network failure in a rewind keeps the position', async () => {
+  const app = await rewind();
+  app.run('settings.liveBuffer = 0; tryAlternateSource = () => false');
+  await app.to(60);
+  Object.assign(app.video, {readyState: 4, currentTime: 1200});
+  for (let i = 0; i < 6; i++) {
+    app.run('_tsHandOverAt = 0');
+    app.video.error = {code: 2};
+    app.video.dispatchEvent({type: 'error'});
+    await app.tick(3000);
+    app.run('stopStallWatchdog()');
+  }
+  assert.ok(app.run('catchup && catchup.seekTo') >= 1200);
+});
+
 // ----- More tracks, and the hand-over -----
 test('a .ts source with 2 audio languages plays native', async () => {
   for (const [info, native] of [

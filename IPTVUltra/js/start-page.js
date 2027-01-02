@@ -90,7 +90,7 @@ function forgetPlaylists(removed, all = false) {
     goToHomeScreen();
   if (all || keys.includes(_loadKey)) {
     _loadKey = '';
-    if (_m3uAbortController) _m3uAbortController.abort();
+    if (_loadAbortController) _loadAbortController.abort();
   }
   // A key can be the start of a different key: the longest key owns the entry
   const owned = (t) => {
@@ -114,6 +114,7 @@ function forgetPlaylists(removed, all = false) {
   }
   _measuredRows = null;
   // The log can have names of channels and servers
+  _lastStreamFail = null;
   _diagLog.length = 0;
   diagSave();
   if (typeof IDBKeyRange === 'undefined') return;

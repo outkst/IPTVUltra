@@ -33,7 +33,7 @@ let epgLoading = false;
 let currentEpgUrl = '';
 let epgRefreshTimer = null;
 let _epgAbortController = null;
-let _m3uAbortController = null;
+let _loadAbortController = null;
 let epgFocusedRowIdx =
     0;  // remote-cursor row in EPG guide (independent of playing channel)
 
@@ -111,14 +111,15 @@ const SUB_OPACITY_OPTIONS = [
   {v: 100, label: '100%'}, {v: 85, label: '85%'}, {v: 70, label: '70%'},
   {v: 55, label: '55%'}
 ];
-// Live rewind buffer (minutes) for HLS channels played through hls.js; 0 =
+// Live rewind buffer (minutes) for the channels that an MSE engine plays; 0 =
 // native player only
 const LIVE_BUFFER_OPTIONS = [
   {v: 0, label: 'Off'}, {v: 2, label: '2 minutes'}, {v: 5, label: '5 minutes'},
   {v: 10, label: '10 minutes'}
 ];
-// The MSE engine that plays HLS channels with the rewind buffer. Shaka Player
-// also reads E-AC-3 audio in MPEG-TS segments, which hls.js cannot read.
+// The MSE engine that plays channels with the rewind buffer. Only Shaka Player
+// plays .ts channels (live-stream.js). Shaka Player also reads E-AC-3 audio in
+// MPEG-TS segments, which hls.js cannot read.
 const LIVE_ENGINE_OPTIONS =
     [{v: 'shaka', label: 'Shaka Player'}, {v: 'hls', label: 'hls.js'}];
 // How Shaka Player gets an Xtream live channel (see live-stream.js)

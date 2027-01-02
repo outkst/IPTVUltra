@@ -800,8 +800,8 @@ async function loadM3UFromUrl(url, epgUrl = '') {
   if (isLoading) return;
   isLoading = true;
   _loadKey = 'm:' + url;
-  if (_m3uAbortController) _m3uAbortController.abort();
-  _m3uAbortController = new AbortController();
+  if (_loadAbortController) _loadAbortController.abort();
+  _loadAbortController = new AbortController();
   resetLazyEpg();
   resetVodState(false);
   epgData.clear();
@@ -827,7 +827,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
     let content = await netFetch(url, NET_DOWNLOAD_MS, (r, kick) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return netText(r, kick);
-    }, _m3uAbortController.signal);
+    }, _loadAbortController.signal);
     updateStartStatus(
         `Downloaded ${
             (content.length / 1024 / 1024).toFixed(1)} MB, parsing...`,
@@ -848,7 +848,7 @@ async function loadM3UFromUrl(url, epgUrl = '') {
     }
   } finally {
     isLoading = false;
-    _m3uAbortController = null;
+    _loadAbortController = null;
     showLoading(false);
     setTimeout(() => {
       if (!startPage.classList.contains('hidden'))

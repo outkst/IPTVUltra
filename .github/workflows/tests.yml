@@ -72,7 +72,7 @@ env:
             part.map((t) => cut(t, size)).join('\n'));
       }
       // No count at the end of the output: the command stopped before its end
-      if (code !== 0 && !/^\d+\/\d+ passed/m.test(out)) {
+      if (code !== 0 && !/^(\d+\/\d+ passed|\d+ of \d+ test files failed)/m.test(out)) {
         const why = code === 124 ? 'the time limit' :
                                    `exit code ${code === null ? signal : code}`;
         note(
