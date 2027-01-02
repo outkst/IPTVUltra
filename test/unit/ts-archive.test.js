@@ -977,6 +977,68 @@ test('a step after the end does not play the same file again', async () => {
   assert.ok(plays > 0);
 });
 
+test(
+    'native steps: pause, an error retry, and steps back to the start',
+    async () => {
+      const app = await rewind({hls: true});
+      app.run('_hlsBroken.add(channels[0].url)');
+      await app.to(40);
+      app.run('stopStallWatchdog()');
+      app.video.readyState = 4;
+      app.video.currentTime = 50;
+      const src = app.video.src;
+      // The steps end where they started
+      app.run('catchupSeek(catchupPos() + 10)');
+      app.run('catchupSeek(catchupPos() - 10)');
+      await app.tick(1000);
+      assert.strictEqual(app.video.src, src);
+      assert.strictEqual(app.run('catchupPos()'), 1250);
+      // Pause before the archive opens: it opens after Play
+      app.run('catchupSeek(catchupPos() - 60)');
+      app.run('videoPlayer.pause()');
+      await app.tick(1000);
+      assert.strictEqual(app.video.src, src);
+      assert.strictEqual(app.video.paused, true);
+      app.run('videoPlayer.play()');
+      await app.tick(1000);
+      assert.match(app.video.src, /2026-12-31:19-19\/1\.ts$/);
+      // A step replaces the retry that waits
+      app.video.error = {code: 2};
+      app.video.dispatchEvent({type: 'error'});
+      assert.strictEqual(app.run('!!_errRetryTimer'), true);
+      app.run('catchupSeek(600)');
+      await app.tick(500);
+      assert.strictEqual(app.run('!!_errRetryTimer'), false);
+      // The old connection can still count: the error costs no reload
+      app.video.dispatchEvent({type: 'error'});
+      assert.strictEqual(app.run('_reloadAttempts'), 0);
+    });
+
+test(
+    'a native archive that stops at the same position gives the error',
+    async () => {
+      const app = await rewind({hls: true});
+      app.run('_hlsBroken.add(channels[0].url)');
+      await app.to(40);
+      app.video.readyState = 4;
+      app.video.currentTime = 50;
+      app.run('_reloadAttempts = 2; reloadStream(true)');
+      assert.strictEqual(app.run('catchup.failAt'), 1250);
+      app.run('startStallWatchdog()');
+      app.video.readyState = 4;
+      const play = async to => {
+        for (let t = app.video.currentTime + 2; t <= to; t += 2) {
+          app.video.currentTime = t;
+          await app.tick(2000);
+        }
+      };
+      app.video.currentTime = 0;
+      await play(48);
+      assert.strictEqual(app.run('_reloadAttempts'), 2);
+      await play(56);
+      assert.strictEqual(app.run('_reloadAttempts'), 0);
+    });
+
 test('a rewind continues as HLS and on the native pipeline', async () => {
   const hls = await rewind({hls: true});
   await hls.to(40);

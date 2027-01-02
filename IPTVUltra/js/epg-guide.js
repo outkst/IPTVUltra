@@ -368,7 +368,10 @@ function catchupTsStream(url, onFail, canWait) {
  */
 function catchupNativeUrl(c) {
   catchupStopSeek(c);
-  const pos = Math.max(0, (c.seekTo || 0) - c.lead);
+  // Shaka Player counted the position in the .m3u8 from the full minute
+  const lead =
+      c.lead || (c.base === null && isHlsUrl(c.url) ? catchupLead(c) : 0);
+  const pos = Math.max(0, (c.seekTo || 0) - lead);
   const part = _xt && channels[c.chIdx] ?
       catchupPart(
           channels[c.chIdx], Object.assign({shift: c.shift}, c.prog), pos) :
@@ -456,6 +459,7 @@ function catchupKeepPosition(url) {
   const plays = videoPlayer.readyState >= 1 && videoPlayer.currentTime > 0;
   if (catchupPlayed()) catchup.played = true;
   if (catchup.moveTo >= 0 || plays) catchup.seekTo = catchupPos();
+  if (plays) catchup.failAt = catchup.seekTo;
 }
 /**
  * Tells if the native pipeline still loads the catch-up. The position is then
@@ -534,6 +538,7 @@ function catchupSeek(pos) {
   c.from = Math.min(
       c.from, Math.max(0, pos - (catchupIsPart() ? 0 : catchupLead(c))));
   if (!catchupIsPart()) {
+    if (catchupNoMeta()) c.seekTo = pos;
     videoPlayer.currentTime = pos;
     return;
   }
@@ -586,22 +591,41 @@ function catchupOpenAt(c, pos) {
     c.timer = setTimeout(() => catchupOpenAt(c, pos), 1000);
     return;
   }
-  if (!catchupStream()) {
+  const native = !catchupStream();
+  // Pause during the wait for the seek: the archive opens after Play
+  if (native && videoPlayer.paused && !videoPlayer.ended &&
+      !videoPlayer.error && videoPlayer.readyState >= 1) {
+    c.timer = setTimeout(() => catchupOpenAt(c, pos), 250);
+    return;
+  }
+  if (native) {
     // The native pipeline starts at a full minute. A step forward must not go
     // back to the start of the minute that plays.
     const at = p => c.prog.start + p * 1000;
     let min = Math.floor(at(pos) / 60000) * 60000;
     if (pos > c.stepFrom && min <= at(c.stepFrom)) min += 60000;
-    if (min > at(c.dur - 1)) {
-      // No full minute comes after this position
+    // No full minute comes after this position, or the steps end where they
+    // started
+    if (min > at(c.dur - 1) || pos === c.stepFrom ||
+        (pos >= c.dur - 1 && c.stepFrom > pos)) {
       catchupStopSeek(c);
-      if (videoPlayer.ended) catchupEnded();
+      if (videoPlayer.ended)
+        catchupEnded();
+      else if (videoPlayer.error && !_errRetryTimer)
+        reloadStream(true, 'step');
       return;
     }
     pos = Math.max(0, (min - c.prog.start) / 1000);
   }
   // The user asked for a new position: it gets all the automatic reloads
   _reloadAttempts = 0;
+  c.failAt = 0;
+  if (native) {
+    // A provider with 1 connection can count the old one for some seconds
+    _tsHandOverAt = Date.now();
+    clearTimeout(_errRetryTimer);
+    _errRetryTimer = null;
+  }
   c.seekTo = pos;
   // The new position can be too new for the archive
   if (catchupIsRecent(c)) c.played = false;
@@ -777,6 +801,7 @@ function startCatchup(chIdx, prog, startAt, follow = false, quiet = false) {
     timer: 0,
     base: null,   // the position where the .ts of the native pipeline starts
     stepFrom: 0,  // the position before a seek that waits
+    failAt: 0,    // the position where the source stopped
     lead,         // the media before the program that seekTo includes (s)
     waits: false  // true while the seek can still change
   };
@@ -829,6 +854,8 @@ const CATCHUP_TAIL_TRIES = 2;  // for less than half of a minute
 /** Does the work for the end of a catch-up. */
 function catchupEnded() {
   const c = catchup;
+  // A step on the native pipeline opens its own position soon
+  if (c.base !== null && c.waits) return;
   // The archive has full minutes: the position can be after the program
   const pos = catchupPos() - (catchupIsPart() ? 0 : catchupLead(c));
   if (!catchupContinues(c, pos)) catchupBackToLive();

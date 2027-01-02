@@ -88,7 +88,12 @@ function startStallWatchdog() {
       stallCount = 0;
       stallLastTime = t;
       // ~30 s of steady playback restores the auto-reload budget
-      if (++_stallGoodChecks >= 15) _reloadAttempts = 0;
+      // (on the native pipeline, an archive plays again from its full minute:
+      // it must get past the position where it stopped)
+      if (++_stallGoodChecks >= 15 &&
+          !(catchup && catchup.base !== null && !vodPlay.active &&
+            catchupPos() <= catchup.failAt + 1))
+        _reloadAttempts = 0;
       if (_altTried.size > 1 && !catchup &&
           _stallGoodChecks * STALL_CHECK_INTERVAL_MS >= ALT_RETRY_GOOD_MS)
         _altTried = new Set([currentChannelIndex]);
