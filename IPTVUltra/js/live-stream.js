@@ -944,6 +944,7 @@ const TS_ARCHIVE_LAST_SECS = 10;
 // The clock of the media is correct when it agrees with the minute of the URL
 const TS_ARCHIVE_CLOCK_SECS = 15;
 const TS_ARCHIVE_SMALL_SECS = 15;  // the media of a connection that is small
+const TS_ARCHIVE_SMALL_MAX = 6;
 
 /** The archive of 1 programme, as a playlist that grows and then ends. */
 class TsArchiveStream extends TsLiveStream {
@@ -1121,22 +1122,43 @@ class TsArchiveStream extends TsLiveStream {
       return true;
     }
     this._disconnect();
-    // An archive that grows gives only a little media to each connection
-    this._small = this.end - this._endBefore < TS_ARCHIVE_SMALL_SECS ?
-        this._small + 1 :
-        0;
+    const wait = this._growWait();
     if (this._held)
       this._reopen = true;
-    else if (this._small > 1)
-      this._retryTimer = setTimeout(
-          () => this._connect(), this._canWait(2 * TS_WAIT_SECS) ? 5000 : 1000);
+    else if (wait < 0)
+      this._finish();
+    else if (wait)
+      this._retryTimer = setTimeout(() => this._connect(), wait);
     else
       this._connect();
     return true;
   }
 
+  /**
+   * Gives the wait before the next connection, if the archive grows: then each
+   * connection gives only a little media.
+   * @return {number} The time (ms), or 0. After a rewind to the newest media,
+   *     -1: the stream ends, and the app waits for a full minute of media
+   *     (catchupContinues). Then the buffer is sufficient for longer waits.
+   */
+  _growWait() {
+    this._small = this.end - this._endBefore < TS_ARCHIVE_SMALL_SECS ?
+        this._small + 1 :
+        0;
+    if (this._small < 2) return 0;
+    if (this._canWait(2 * TS_WAIT_SECS)) return 5000;
+    return this._small >= TS_ARCHIVE_SMALL_MAX && catchup && catchup.follow ?
+        -1 :
+        1000;
+  }
+
   _lost(reason, refused = false) {
     if (this._endHere(false)) return;
+    const wait = this._seq && this.end > this._endBefore ? this._growWait() : 0;
+    if (wait < 0) {
+      this._finish();
+      return;
+    }
     this._disconnect();
     const n = this._tries++;
     // After the last media, a provider answers with an error or with no data
@@ -1153,7 +1175,7 @@ class TsArchiveStream extends TsLiveStream {
     diagLog(`Catch-up stream: ${reason}, connects again`);
     this._retryTimer = setTimeout(
         () => this._connect(),
-        TS_RETRY_MS[Math.min(n + 1, TS_RETRY_MS.length - 1)]);
+        Math.max(wait, TS_RETRY_MS[Math.min(n + 1, TS_RETRY_MS.length - 1)]));
   }
 
   /** All the media came: the playlist gets its end. */

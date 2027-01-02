@@ -176,6 +176,7 @@ videoPlayer.addEventListener('playing', function() {
     _perfFirstPlay = true;
     perfMark('first-playing');
   }
+  catchupEdgePlays();
   if (vodPlay.active) {
     document.getElementById('vodLoading').classList.add('hidden');
     document.getElementById('vodPaused').classList.add('hidden');
@@ -301,12 +302,14 @@ videoPlayer.addEventListener('error', function() {
     noteStreamFailureForAccount(
         currentChannelIndex);  // first failure: is it the account rather than
                                // the channel?
-  if (_reloadAttempts >= MAX_AUTO_RELOADS) {
+  if (_reloadAttempts >= maxAutoReloads()) {
     if (!catchupGivesUp() && !tryAlternateSource(msg)) showStreamError(msg);
     return;
   }
-  if (Date.now() - _tsHandOverAt > TS_HAND_OVER_MS) _reloadAttempts++;
-  statusArea.innerText =
+  if (catchupAtEdge() || Date.now() - _tsHandOverAt > TS_HAND_OVER_MS)
+    _reloadAttempts++;
+  statusArea.innerText = catchupAtEdge() ?
+      CATCHUP_WAIT_TEXT :
       `⚠️ ${msg} — retrying (${_reloadAttempts}/${MAX_AUTO_RELOADS}) …`;
   const idx = currentChannelIndex;
   if (_errRetryTimer) clearTimeout(_errRetryTimer);

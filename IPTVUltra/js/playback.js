@@ -68,10 +68,7 @@ function startStallWatchdog() {
                 limit * STALL_CHECK_INTERVAL_MS / 1000} s (readyState ${
                 videoPlayer.readyState}, t=${t.toFixed(1)} s)`,
             '');
-        // A rewind with no picture: its position can be too new for the archive
-        const max =
-            catchup && catchup.follow && !catchup.played ? 1 : MAX_AUTO_RELOADS;
-        if (_reloadAttempts >= max) {
+        if (_reloadAttempts >= maxAutoReloads()) {
           // Budget exhausted: try another source of the same channel, else stop
           // hammering it and tell the user
           stopStallWatchdog();
@@ -166,7 +163,9 @@ function enterLivePlayer() {
   placeLiveNotice();
   playerEl.classList.remove('hidden');
   document.getElementById('vodPaused')
-      .classList.toggle('hidden', !videoPlayer.paused);
+      .classList.toggle(
+          'hidden',
+          catchup && catchup.growing ? !catchup.paused : !videoPlayer.paused);
   document.getElementById('vodLoading').classList.add('hidden');
   document.getElementById('vodNext').classList.add('hidden');
   player.focus = 'bar';
@@ -628,13 +627,16 @@ function reloadStream(auto, cause) {
   const isAuto = auto === true;
   if (!isAuto)
     _reloadAttempts = 0;  // a manual reload restores the auto-reload budget
-  stopStallWatchdog();
   const c = catchup && catchup.chIdx === currentChannelIndex ? catchup : null;
+  // At the end of its media, the video is paused
+  const waited = !!c && c.growing && !c.paused;
+  if (c) catchupStopGrowing(c);
+  stopStallWatchdog();
   // A catch-up continues from the position in the program
   if (c) catchupKeepPosition(c.url);
   if (c && !isAuto) c.native = false;
   const url = c ? c.url : channels[currentChannelIndex].url;
-  const wasPlaying = !videoPlayer.paused;
+  const wasPlaying = waited || !videoPlayer.paused;
   videoPlayer.pause();
   umsNoteCurrentId();
   const why = typeof cause === 'string' ? cause :
@@ -650,15 +652,15 @@ function reloadStream(auto, cause) {
   if (c && !liveEngine.shaka) catchupSeekOnLoad(c);
   if (wasPlaying || isAuto) videoPlayer.play().catch(e => console.log);
   startStallWatchdog();
-  const reloading = isAuto ?
-      `🔄 Reloading (${_reloadAttempts}/${MAX_AUTO_RELOADS}) …` :
-      '🔄 Reloading ...';
+  const reloading = catchupAtEdge() ? CATCHUP_WAIT_TEXT :
+      isAuto ? `🔄 Reloading (${_reloadAttempts}/${MAX_AUTO_RELOADS}) …` :
+               '🔄 Reloading ...';
   statusArea.innerText = reloading;
   setTimeout(() => {
     // The user can go to the start page in the 2 s, and a different message
     // (account, placeholder) can replace the text
     const ch = channels[currentChannelIndex];
-    if (ch && statusArea.innerText === reloading)
+    if (ch && statusArea.innerText === reloading && !catchupAtEdge())
       statusArea.innerText = `▶️ ${ch.name}`;
   }, 2000);
   showTopControls();

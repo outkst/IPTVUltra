@@ -935,6 +935,8 @@ test('a rewind waits for the recording, then it continues', async () => {
   await app.tick(1000);
   await app.load();
   assert.strictEqual(app.server.requests.length, n + 1);
+  assert.strictEqual(shown(), true);  // until the new media plays
+  app.video.dispatchEvent({type: 'playing'});
   assert.strictEqual(
       Math.round(app.run('catchup.prog.start + catchupPos() * 1000') - at), 0);
   assert.strictEqual(shown(), false);
@@ -978,7 +980,7 @@ test('a rewind goes to live when the recording does not grow', async () => {
   const from = app.run('catchup.seekTo');
   app.video.currentTime = from + 20;
   const t = app.run('Date.now()');
-  for (let i = 0; i < 8 && app.run('catchup'); i++) {
+  for (let i = 0; i < 12 && app.run('catchup'); i++) {
     await app.end(0);
     await app.tick(61000);
     await app.load();
@@ -988,7 +990,7 @@ test('a rewind goes to live when the recording does not grow', async () => {
   }
   assert.strictEqual(app.run('catchup'), null);
   const min = (app.run('Date.now()') - t) / 60000;
-  assert.ok(min > 3 && min < 7, String(min));
+  assert.ok(min > 5 && min < 9, String(min));
 });
 
 test('a rewind that is too new for the recording waits', async () => {
@@ -1092,13 +1094,20 @@ test('a slow archive plays from its first connection', async () => {
 });
 
 test('an archive that grows slowly gets few connections', async () => {
+  for (const broken of [false, true]) await growsSlowly(broken);
+});
+async function growsSlowly(broken) {
   const app = await setup();
   let end = 20;
   app.server.answer = (r) => {
     setImmediate(() => {
       const from = 60 * /18-(\d\d)/.exec(r.url)[1];  // the minute
       for (let t = from; t < end; t += 2) r.send(json({start: t, duration: 2}));
-      r.close();
+      // A full length that the server does not send is a network error
+      if (broken)
+        setTimeout(() => r.ctl.error(new Error('network')), 1);
+      else
+        r.close();
     });
   };
   await app.catchup(0);
@@ -1110,8 +1119,8 @@ test('an archive that grows slowly gets few connections', async () => {
     app.buffered(0, end - 2);
   }
   const n = app.server.requests.length;
-  assert.ok(n > 5 && n < 20, String(n));
-});
+  assert.ok(n > 5 && n < 20, `${broken} ${n}`);
+}
 
 test('2 providers can have the same stream ID', async () => {
   const app = await setup();

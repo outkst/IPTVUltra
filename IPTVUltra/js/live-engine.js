@@ -568,7 +568,7 @@ function liveEngineDestroy(keepShaka = false) {
   liveEngine.url = '';
   liveEngine.tech = '';
   liveEngine.placeholder = false;
-  hideLiveNotice();
+  if (!catchupAtEdge()) hideLiveNotice();
 }
 /**
  * Runs a function when no Shaka Player destroy is pending.
