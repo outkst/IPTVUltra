@@ -895,15 +895,18 @@ function catchupPauseGrowing(pause) {
   showPlayerControls();
 }
 /**
- * Gives the number of reloads for a picture that does not start. A rewind has
- * 1 when its position can be too new for the archive.
- * @return {number}
+ * Tells if a rewind has no picture, and its position can be too new for the
+ * archive. Then the app gives the notice in place of an error.
+ * @return {boolean}
  */
-function maxStallReloads() {
+function catchupTooNew() {
   const c = catchup;
-  if (!c || !c.follow || c.played) return MAX_AUTO_RELOADS;
-  const at = c.prog.start + (c.seekTo - c.lead) * 1000;
-  return Date.now() - at < CATCHUP_RECENT_MS ? 1 : MAX_AUTO_RELOADS;
+  if (!c || !c.follow || c.played || vodPlay.active || vodMode !== 'live' ||
+      Date.now() - c.prog.start - (c.seekTo - c.lead) * 1000 > CATCHUP_LATE_MS)
+    return false;
+  c.edge = true;
+  catchupWaitNotice();
+  return true;
 }
 /**
  * Waits for the archive, or goes to live, when a rewind got no media after all

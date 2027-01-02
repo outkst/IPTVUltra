@@ -68,7 +68,7 @@ function startStallWatchdog() {
                 limit * STALL_CHECK_INTERVAL_MS / 1000} s (readyState ${
                 videoPlayer.readyState}, t=${t.toFixed(1)} s)`,
             '');
-        if (_reloadAttempts >= maxStallReloads()) {
+        if (_reloadAttempts >= (catchupTooNew() ? 1 : MAX_AUTO_RELOADS)) {
           // Budget exhausted: try another source of the same channel, else stop
           // hammering it and tell the user
           stopStallWatchdog();

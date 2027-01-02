@@ -306,9 +306,9 @@ videoPlayer.addEventListener('error', function() {
     if (!catchupGivesUp() && !tryAlternateSource(msg)) showStreamError(msg);
     return;
   }
-  if (catchupAtEdge() || Date.now() - _tsHandOverAt > TS_HAND_OVER_MS)
-    _reloadAttempts++;
-  statusArea.innerText = catchupAtEdge() ?
+  const tooNew = catchupTooNew();
+  if (tooNew || Date.now() - _tsHandOverAt > TS_HAND_OVER_MS) _reloadAttempts++;
+  statusArea.innerText = tooNew ?
       CATCHUP_WAIT_TEXT :
       `⚠️ ${msg} — retrying (${_reloadAttempts}/${MAX_AUTO_RELOADS}) …`;
   const idx = currentChannelIndex;
